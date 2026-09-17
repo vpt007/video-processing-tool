@@ -1,0 +1,19 @@
+# Build artifacts
+/nob
+/build/
+/bin/
+
+# Runtime logs
+/vpt_log.txt
+/log/*.txt
+!log/.gitkeep
+
+# ImGui runtime layout file
+/imgui.ini
+
+# Editor
+.vscode/
+nob.exe
+build/
+bin/
+vpt_v0.7_win64/
