@@ -1170,23 +1170,35 @@ void render_remove_sub_popup(void)
 	}
 }
 
-void render_tools()
+void render_tools(void)
 {
 	igBeginGroup();
-	int n = 7; // total items 
-	ImVec2 btn_size = {145,145};
-	float total_btn = btn_size.x * n;
-	// float spacing = (igGetContentRegionAvail().x - total_btn) / (n - 1);
-	// igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){spacing, 0});
-	igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){10, 0});
-		const int icon_size = big_icon_size;
+	int n = 7; // total items
+	float total_width = igGetContentRegionAvail().x;
+	float spacing = igGetStyle()->ItemSpacing.x;
+	float cell = (total_width - (n - 1) * spacing) / (float)n;
+	if (cell < 20.0f)
+		cell = 20.0f;
+	float btn_h = cell * 0.35f;
+	if (btn_h < 36.0f)
+		btn_h = 36.0f;
+	if (btn_h > 65.0f)
+		btn_h = 65.0f;
+	ImVec2 btn_size = {cell, btn_h};
+
+	igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){spacing, 0});
+	float icon_size = btn_h * 0.6f;
+	if (icon_size > (float)big_icon_size)
+		icon_size = (float)big_icon_size;
+	if (icon_size < 16.0f)
+		icon_size = 16.0f;
+
 	igPushFont(icon_font, icon_size);
 	if (igButton(i_vpu_icon_thumbnail, btn_size))
 		handle_add_thumbnail(NULL);
 	igPopFont();
 	tooltip("Add a cover thumbnail");
 	igSameLine(0.0f, -1.0f);
-
 
 	igPushFont(icon_font, icon_size);
 	if (igButton(i_VPU_Icon_Vector_Remove_Thumbnail_2, btn_size))
@@ -1195,7 +1207,6 @@ void render_tools()
 	tooltip("Remove Thumbnail");
 	igSameLine(0.0f, -1.0f);
 
-
 	igPushFont(icon_font, icon_size);
 	if (igButton(i_VPU_Icon_Vector_Select_Frame_as_Thumbnail, btn_size))
 		handle_add_thumbnail(NULL);
@@ -1203,16 +1214,14 @@ void render_tools()
 	tooltip("This frame as thumbnail");
 	igSameLine(0.0f, -1.0f);
 
-
-
 	igPushFont(icon_font, icon_size);
-	jh_chk_button(i_vpu_icon_crop,&crop_enabled,btn_size);
+	jh_chk_button(i_vpu_icon_crop, &crop_enabled, btn_size);
 	igPopFont();
 	tooltip("Toogle Crop");
 	igSameLine(0.0f, -1.0f);
 
 	igPushFont(icon_font, icon_size);
-	jh_chk_button(i_vpu_icon_trim,&should_trim,btn_size);
+	jh_chk_button(i_vpu_icon_trim, &should_trim, btn_size);
 	igPopFont();
 	tooltip("Toogle Trim");
 	igSameLine(0.0f, -1.0f);
@@ -1230,34 +1239,37 @@ void render_tools()
 	igPopFont();
 	tooltip("Add subtitle");
 
-
 	igPopStyleVar(1);
 	igEndGroup();
 
 	render_remove_sub_popup();
 	if (add_thumbnail_path[0] || add_subtitle_path[0] ||
-	    remove_sub_enabled) {
+		remove_sub_enabled)
+	{
 		igSpacing();
-		if (add_thumbnail_path[0]) {
+		if (add_thumbnail_path[0])
+		{
 			igText("%s %s", i_vpu_icon_thumbnail,
-			       add_thumbnail_path);
+				   add_thumbnail_path);
 			igSameLine(0, 6);
 			if (igButton("x##thumb", (ImVec2){0, 0}))
 				add_thumbnail_path[0] = 0;
 		}
-		if (add_subtitle_path[0]) {
+		if (add_subtitle_path[0])
+		{
 			igText("%s %s", i_vpu_icon_add_subs, add_subtitle_path);
 			igSameLine(0, 6);
 			igSetNextItemWidth(80);
 			igInputText("lang##sub", add_subtitle_lang,
-				    sizeof(add_subtitle_lang), 0, NULL, NULL);
+						sizeof(add_subtitle_lang), 0, NULL, NULL);
 			igSameLine(0, 6);
 			if (igButton("x##sub", (ImVec2){0, 0}))
 				add_subtitle_path[0] = 0;
 		}
-		if (remove_sub_enabled) {
+		if (remove_sub_enabled)
+		{
 			igText("%s remove subtitle #%d", i_vpu_icon_delete_sub,
-			       remove_sub_index);
+				   remove_sub_index);
 			igSameLine(0, 6);
 			if (igButton("x##rmsub", (ImVec2){0, 0}))
 				remove_sub_enabled = 0;
@@ -1265,12 +1277,12 @@ void render_tools()
 	}
 }
 
+/* Render the single-click edit controls: rotation, flip, volume, mute/mono,
+   and aspect ratio. Resizes proportionally with available space. */
 void render_single_click_items(ImVec2 size)
 {
-	VideoConfig cfg_before = video_config;
-	int crop_before = crop_enabled;
-	float cl0 = crop_l, ct0 = crop_t, cr0 = crop_r, cb0 = crop_b;
-	enum RotateOption {
+	enum RotateOption
+	{
 		ROTATE_90,
 		ROTATE_180,
 		ROTATE_270,
@@ -1284,34 +1296,55 @@ void render_single_click_items(ImVec2 size)
 	local_reset_seq = app_reset_seq;
 	if (do_reset)
 		selected_rotation_button = ROTATE_NONE;
+
 	igBeginChild_Str("##singleclick", size, ImGuiChildFlags_AutoResizeY, 0);
+
+	float total_width = igGetContentRegionAvail().x;
+	float spacing_x = igGetStyle()->ItemSpacing.x;
+	float spacing_y = igGetStyle()->ItemSpacing.y;
+	float frame_h = igGetFrameHeight();
+
+	float cell4 = (total_width - 3.0f * spacing_x) / 4.0f;
+	if (cell4 < 20.0f)
+		cell4 = 20.0f;
+	float cell2 = (total_width - 1.0f * spacing_x) / 2.0f;
+	if (cell2 < 20.0f)
+		cell2 = 20.0f;
+
+	float icon_s = (float)small_icon_size;
+	if (cell4 * 0.52f > icon_s)
+		icon_s = cell4 * 0.52f;
+	float icon_b = (float)big_icon_size;
+	if (cell2 * 0.48f > icon_b)
+		icon_b = cell2 * 0.48f;
+
+	// 1. Rotate row
 	static int custom_rotate_angle = 0;
 	static RadioBtnItem items[ROTATE_END];
 	items[ROTATE_90] = (RadioBtnItem){i_vpu_icon_rotate_90, ROTATE_90,
-					  "Rotate 90 clockwise", NULL};
+									  "Rotate 90 clockwise", NULL};
 	items[ROTATE_180] = (RadioBtnItem){i_vpu_icon_rotate_180, ROTATE_180,
-					   "Rotate 180", NULL};
+									   "Rotate 180", NULL};
 	items[ROTATE_270] =
-	    (RadioBtnItem){i_vpu_icon_rotate_270, ROTATE_270,
-			   "Rotate 90 counter-clockwise", NULL};
+		(RadioBtnItem){i_vpu_icon_rotate_270, ROTATE_270,
+					   "Rotate 90 counter-clockwise", NULL};
 	items[ROTATE_CUSTOM] = (RadioBtnItem){
-	    i_vpu_icon_rotate_custom, ROTATE_CUSTOM, "Rotate by a custom angle",
-	    NULL, &custom_rotate_angle};
-	int n = ROTATE_END;
-	float total_width = igGetContentRegionAvail().x;
-	float spacing = igGetStyle()->ItemSpacing.x;
-	float cell = (total_width - (n - 1) * spacing) / n;
-	ImVec2 btn_size = {cell, cell};
-	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, small_icon_size);
+		i_vpu_icon_rotate_custom, ROTATE_CUSTOM, "Rotate by a custom angle",
+		NULL, &custom_rotate_angle};
+
+	ImVec2 btn_size4 = {cell4, cell4};
+	for (int i = 0; i < ROTATE_END; i++)
+	{
+		igPushFont(icon_font, icon_s);
 		jh_radio_button(items[i].label, &selected_rotation_button,
-				items[i].id, btn_size);
+						items[i].id, btn_size4);
 		igPopFont();
 		tooltip(items[i].tooltip);
-		if (i < (n - 1))
+		if (i < (ROTATE_END - 1))
 			igSameLine(0.0f, -1.0f);
 	}
-	switch (selected_rotation_button) {
+	switch (selected_rotation_button)
+	{
 	case ROTATE_90:
 		video_config.rotate = 90;
 		break;
@@ -1327,41 +1360,39 @@ void render_single_click_items(ImVec2 size)
 		video_config.rotate = 0;
 		break;
 	}
-	/* Reserve a fixed-height row for the custom-angle slider so
-	   showing/hiding it never reflows everything below it. */
+
+	// 2. Custom angle slider
+	if (selected_rotation_button == ROTATE_CUSTOM)
 	{
-		ImVec2 cur = igGetCursorScreenPos();
-		if (selected_rotation_button == ROTATE_CUSTOM) {
-			static float angle_deg = 0.0f;
-			static float angle_rad = 0.0f;
-			angle_rad = angle_deg * (3.14159265f / 180.0f);
-			igSetNextItemWidth(total_width);
-			if (igSliderAngle("##custom_angle", &angle_rad, -180.0f,
-					  180.0f, "%.0f deg", 0))
-				angle_deg = angle_rad * (180.0f / 3.14159265f);
-			video_config.rotate = (int)angle_deg;
-		} else {
-			/* igDummy((ImVec2){total_width, row_h}); */
-		}
-		(void)cur;
+		static float angle_deg = 0.0f;
+		static float angle_rad = 0.0f;
+		angle_rad = angle_deg * (3.14159265f / 180.0f);
+		igSetNextItemWidth(total_width);
+		if (igSliderAngle("##custom_angle", &angle_rad, -180.0f,
+						  180.0f, "%.0f deg", 0))
+			angle_deg = angle_rad * (180.0f / 3.14159265f);
+		video_config.rotate = (int)angle_deg;
 	}
 
+	// 3. Flip row
 	static ChkBtnItem items2[] = {{i_vpu_icon_fliph, &video_config.flip_h,
-				       "Flip horizontally", NULL},
-				      {i_vpu_icon_flipv, &video_config.flip_v,
-				       "Flip vertically", NULL}};
-	n = ARR_LEN(items2);
-	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
-	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, big_icon_size);
-		jh_chk_button(items2[i].label, items2[i].status, btn_size);
+								   "Flip horizontally", NULL},
+								  {i_vpu_icon_flipv, &video_config.flip_v,
+								   "Flip vertically", NULL}};
+	ImVec2 btn_size2 = {cell2, cell2};
+	for (int i = 0; i < 2; i++)
+	{
+		igPushFont(icon_font, icon_b);
+		jh_chk_button(items2[i].label, items2[i].status, btn_size2);
 		igPopFont();
 		tooltip(items2[i].tooltip);
-		if (i < (n - 1))
+		if (i < 1)
 			igSameLine(0.0f, -1.0f);
 	}
-	enum VolumeOption {
+
+	// 4. Volume row
+	enum VolumeOption
+	{
 		VOLUME_NONE = -1,
 		VOLUME_25_UP,
 		VOLUME_25_DOWN,
@@ -1369,27 +1400,26 @@ void render_single_click_items(ImVec2 size)
 		VOLUME_50_DOWN
 	};
 	static RadioBtnItem items3[] = {
-	    {i_vpu_icon_volume_50_up, VOLUME_50_UP, "Increase volume by 50%%",NULL},
-	    {i_vpu_icon_volume_25_Up, VOLUME_25_UP, "Increase volume by 25%%",NULL},
-	    {i_vpu_icon_volume_50_down, VOLUME_50_DOWN, "Reduce volume by 50%%",NULL},
-	    {i_vpu_icon_volume_25_down, VOLUME_25_DOWN, "Reduce volume by 25%%",NULL},
+		{i_vpu_icon_volume_50_up, VOLUME_50_UP, "Increase volume by 50%%", NULL},
+		{i_vpu_icon_volume_25_Up, VOLUME_25_UP, "Increase volume by 25%%", NULL},
+		{i_vpu_icon_volume_50_down, VOLUME_50_DOWN, "Reduce volume by 50%%", NULL},
+		{i_vpu_icon_volume_25_down, VOLUME_25_DOWN, "Reduce volume by 25%%", NULL},
 	};
-	n = ARR_LEN(items3);
-	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
 	static int selected_volume_btn = VOLUME_NONE;
 	if (do_reset)
 		selected_volume_btn = VOLUME_NONE;
-	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, small_icon_size);
+	for (int i = 0; i < 4; i++)
+	{
+		igPushFont(icon_font, icon_s);
 		jh_radio_button(items3[i].label, &selected_volume_btn,
-				items3[i].id, btn_size);
+						items3[i].id, btn_size4);
 		igPopFont();
 		tooltip(items3[i].tooltip);
-		if (i < (n - 1))
+		if (i < 3)
 			igSameLine(0.0f, -1.0f);
 	}
-	switch (selected_volume_btn) {
+	switch (selected_volume_btn)
+	{
 	case VOLUME_25_UP:
 		video_config.scale_volume = 25;
 		break;
@@ -1406,110 +1436,101 @@ void render_single_click_items(ImVec2 size)
 		video_config.scale_volume = 0;
 		break;
 	}
+
+	// 5. Mute / Mono row
 	static ChkBtnItem items4[] = {
-	    {i_vpu_icon_volume_mute, &video_config.mute, "Strip all audio",NULL},
-	    {i_vpu_icon_stero2mono, &video_config.sterio_to_mono,
-	     "Downmix stereo to mono", NULL},
+		{i_vpu_icon_volume_mute, &video_config.mute, "Strip all audio", NULL},
+		{i_vpu_icon_stero2mono, &video_config.sterio_to_mono,
+		 "Downmix stereo to mono", NULL},
 	};
-	n = ARR_LEN(items4);
-	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
-	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, big_icon_size);
-		jh_chk_button(items4[i].label, items4[i].status, btn_size);
+	for (int i = 0; i < 2; i++)
+	{
+		igPushFont(icon_font, icon_b);
+		jh_chk_button(items4[i].label, items4[i].status, btn_size2);
 		igPopFont();
 		tooltip(items4[i].tooltip);
-		if (i < (n - 1))
+		if (i < 1)
 			igSameLine(0.0f, -1.0f);
 	}
+
+	// 6. Aspect ratio row
 	static const char *items_aspect_ratio[] = {A(16, 9),
-						   A(4, 3),
-						   A(3, 2),
-						   A(21, 9),
-						   A(5, 4),
-						   A(1, 1),
-						   A(18, 9),
-						   A(32, 9),
-						   A(16, 10),
-						   A(2, 1),
-						   A(4, 1),
-						   A(3, 1),
-						   original_aspect_ratio};
+											   A(4, 3),
+											   A(3, 2),
+											   A(21, 9),
+											   A(5, 4),
+											   A(1, 1),
+											   A(18, 9),
+											   A(32, 9),
+											   A(16, 10),
+											   A(2, 1),
+											   A(4, 1),
+											   A(3, 1),
+											   original_aspect_ratio};
 	static const char *items_aspect_ratio_reverse[] = {
-	    AR(16, 9),
-	    AR(4, 3),
-	    AR(3, 2),
-	    AR(21, 9),
-	    AR(5, 4),
-	    AR(1, 1),
-	    AR(18, 9),
-	    AR(32, 9),
-	    AR(16, 10),
-	    AR(2, 1),
-	    AR(4, 1),
-	    AR(3, 1),
-	    original_aspect_ratio_reverse};
+		AR(16, 9),
+		AR(4, 3),
+		AR(3, 2),
+		AR(21, 9),
+		AR(5, 4),
+		AR(1, 1),
+		AR(18, 9),
+		AR(32, 9),
+		AR(16, 10),
+		AR(2, 1),
+		AR(4, 1),
+		AR(3, 1),
+		original_aspect_ratio_reverse};
 	static const char **combo_box_item[] = {items_aspect_ratio,
-						items_aspect_ratio_reverse};
+											items_aspect_ratio_reverse};
 	static int idx = 0;
-	n = 2;
-	cell = (total_width - (n - 1) * spacing) / n;
-	igSetNextItemWidth(cell);
+	igSetNextItemWidth(cell2);
 	static int aspect_ratio_selected = ARR_LEN(items_aspect_ratio) - 1;
-	if (do_reset) {
+	if (do_reset)
+	{
 		idx = 0;
 		aspect_ratio_selected = ARR_LEN(items_aspect_ratio) - 1;
 	}
 	bool ratio_state_changed = igCombo_Str_arr(
-	    "##ratio", &aspect_ratio_selected, combo_box_item[idx],
-	    ARR_LEN(items_aspect_ratio), 0);
+		"##ratio", &aspect_ratio_selected, combo_box_item[idx],
+		ARR_LEN(items_aspect_ratio), 0);
 	tooltip("Set the output aspect ratio");
 	igSameLine(0.0f, -1.0f);
-	btn_size = (ImVec2){cell, igGetItemRectSize().y};
-	if (igButton("Flip ratio", btn_size)) {
+	ImVec2 flip_btn_size = (ImVec2){cell2, igGetItemRectSize().y};
+	if (igButton("Flip ratio", flip_btn_size))
+	{
 		idx ^= 1;
 		ratio_state_changed = true;
 	}
 	tooltip("Swap width:height of the chosen ratio");
-	if (ratio_state_changed) {
+	if (ratio_state_changed)
+	{
 		if (aspect_ratio_selected ==
-		    (int)ARR_LEN(items_aspect_ratio) - 1 && idx == 0) {
+				(int)ARR_LEN(items_aspect_ratio) - 1 &&
+			idx == 0)
+		{
 			video_config.aspect_ratio = (ImVec2){0, 0};
-		} else {
+		}
+		else
+		{
 			ImVec2 ratio;
 			sscanf(combo_box_item[idx][aspect_ratio_selected],
-			       "%f:%f", &ratio.x, &ratio.y);
+				   "%f:%f", &ratio.x, &ratio.y);
 			video_config.aspect_ratio = ratio;
 		}
 	}
-	igSpacing();
-#if 0
-	igCheckbox("Scale", (bool *)&scale_enabled);
-	tooltip("Resize the video to a target resolution");
-	if (scale_enabled) {
-		igCheckbox("Keep aspect ratio", (bool *)&scale_keep_aspect);
-		tooltip("Height is derived from width to preserve the original "
-			"ratio");
-		float half = (igGetContentRegionAvail().x - spacing) / 2.0f;
-		igSetNextItemWidth(half);
-		igInputInt("##scale_w", &scale_w, 0, 0, 0);
-		tooltip("Output width in pixels");
-		if (!scale_keep_aspect) {
-			igSameLine(0.0f, -1.0f);
-			igSetNextItemWidth(half);
-			igInputInt("##scale_h", &scale_h, 0, 0, 0);
-			tooltip("Output height in pixels");
-		}
-		if (scale_w < 2)
-			scale_w = 2;
-		if (scale_h < 2)
-			scale_h = 2;
-	}
-#endif
+
 	igEndChild();
-	static float trim_start;
-	static float trim_end = 0;
-	if (do_reset) {
+}
+
+static float trim_start = 0.0f;
+static float trim_end = 0.0f;
+
+/* Render the trim timeline and audio-track timeline with playhead scrubbing. */
+void render_timeline_section(int do_reset)
+{
+	if (do_reset)
+	{
 		trim_start = 0.0f;
 		trim_end = 0.0f;
 	}
@@ -1521,100 +1542,104 @@ void render_single_click_items(ImVec2 size)
 	int tl_drag = 0;
 	float tl_scrub = 0.0f;
 	TimelineTrimWidget("##tl", &trim_start, &trim_end, tl_dur,
-			   (ImVec2){igGetContentRegionAvail().x, 50.0f},
-			   &tl_drag, &tl_scrub,should_trim);
-	if (vp) {
+					   (ImVec2){igGetContentRegionAvail().x, 50.0f},
+					   &tl_drag, &tl_scrub, should_trim);
+	if (vp)
+	{
 		static int tl_was_dragging = 0;
 		static double tl_last_seek_t = -1.0;
 		static float tl_last_sent = -1.0f;
-		if (tl_drag && !tl_was_dragging) {
+		if (tl_drag && !tl_was_dragging)
+		{
 			if (vp_engine_is_playing(vp->eng))
 				vp_engine_pause(vp->eng);
 			vp_engine_scrub_begin(vp->eng);
 			tl_last_seek_t = -1.0;
 			tl_last_sent = -1.0f;
 		}
-		if (tl_drag) {
+		if (tl_drag)
+		{
 			double now = glfwGetTime();
 			if (tl_scrub != tl_last_sent &&
-			    (tl_last_seek_t < 0.0 ||
-			     now - tl_last_seek_t >= 0.04)) {
+				(tl_last_seek_t < 0.0 ||
+				 now - tl_last_seek_t >= 0.04))
+			{
 				vp_engine_seek(vp->eng, tl_scrub, false);
 				tl_last_sent = tl_scrub;
 				tl_last_seek_t = now;
 			}
 		}
-		if (!tl_drag && tl_was_dragging) {
+		if (!tl_drag && tl_was_dragging)
+		{
 			if (tl_last_sent >= 0.0f)
 				vp_engine_seek(vp->eng, tl_last_sent, true);
 			vp_engine_scrub_end(vp->eng);
 		}
 		tl_was_dragging = tl_drag;
 	}
-#if 1
-	igBeginGroup();
-	{
-		const float width = igGetContentRegionAvail().x;
 
-	igBeginDisabled(video_config.mute);	
-		if(should_trim)
-			AudioTracksTimeline(width, trim_start,trim_end, tl_dur);
-		else
-			AudioTracksTimeline(width, 0.0f,tl_dur, tl_dur);
-	}
+	const float width = igGetContentRegionAvail().x;
+	igBeginDisabled(video_config.mute);
+	if (should_trim)
+		AudioTracksTimeline(width, trim_start, trim_end, tl_dur);
+	else
+		AudioTracksTimeline(width, 0.0f, tl_dur, tl_dur);
 	igEndDisabled();
 
-	memset(audio_removed,video_config.mute,sizeof(audio_removed));
-	render_tools();
-	igEndGroup();
-#endif
-	igBeginGroup();
-	static char out_folder_name[OS_PATHMAX];
-	static bool out_same_as_input = true;
-	// igCheckbox("Output folder same as input folder", &out_same_as_input);
-	btn_size.y = 0;
-	btn_size.x = 200;
-	jh_chk_button("Quick Save", &out_same_as_input, (ImVec2){0,0});
+	memset(audio_removed, video_config.mute, sizeof(audio_removed));
+}
+
+static char out_folder_name[OS_PATHMAX];
+static bool out_same_as_input = true;
+static VideoConfig applied_cfg;
+static int applied_init = 0;
+static int applied_crop_en = 0;
+static int a_sc_en = 0, a_sc_w = 0, a_sc_h = 0, a_sc_ka = 1;
+static double pre_f = 0.0;
+
+/* Render the bottom footer section: quick save, output folder, browse, and render/export progress. */
+void render_footer_section(int do_reset)
+{
+	float spacing = igGetStyle()->ItemSpacing.x;
+
+	// Row 1: Quick Save / Output Folder / Browse
+	jh_chk_button("Quick Save", &out_same_as_input, (ImVec2){0, 0});
 	igSameLine(0.0f, -1.0f);
-	igSetNextItemWidth(igGetContentRegionAvail().x - btn_size.x - spacing-200);
+
+	float browse_w = 120.0f;
+	float avail_input = igGetContentRegionAvail().x - browse_w - spacing;
+	if (avail_input < 80.0f)
+		avail_input = 80.0f;
+
+	igSetNextItemWidth(avail_input);
 	igBeginDisabled(out_same_as_input);
 	igInputTextWithHint("##input_out_folder", "Output Folder",
-			    out_folder_name, sizeof(out_folder_name), 0, NULL,
-			    NULL);
+						out_folder_name, sizeof(out_folder_name), 0, NULL,
+						NULL);
 	igSameLine(0.0f, -1.0f);
-	if (igButton(i_folder_open " Browse", btn_size)) {
+	if (igButton(i_folder_open " Browse", (ImVec2){browse_w, 0}))
+	{
 		const char *folder =
-		    tinyfd_selectFolderDialog("Select Folder", "");
-		if (folder) {
+			tinyfd_selectFolderDialog("Select Folder", "");
+		if (folder)
+		{
 			strncpy(out_folder_name, folder,
-				sizeof(out_folder_name) - 1);
+					sizeof(out_folder_name) - 1);
 			out_folder_name[sizeof(out_folder_name) - 1] = '\0';
 		}
 	}
-	if(vp && out_same_as_input){
-				os_path_dirname(out_folder_name,sizeof(out_folder_name),current_video_path);
+	if (vp && out_same_as_input)
+	{
+		os_path_dirname(out_folder_name, sizeof(out_folder_name), current_video_path);
 	}
 	igEndDisabled();
-	igSameLine(0.0f, -1.0f);
-	/* Apply preview filters only when the user is NOT mid-interaction.
-	   Dragging a crop/scale slider changes values every frame; rebuilding
-	   the filtergraph and re-seeking on every one of those frames floods
-	   the engine and freezes the preview (the "crop hangs the player" bug).
-	   Compare against the LAST APPLIED state and commit once interaction
-	   settles, so a slider applies on release. */
-	static VideoConfig applied_cfg;
-	static int applied_init = 0;
+
+	// Preview filter updates
 	if (do_reset)
 		applied_init = 0;
-	static int applied_crop_en = 0;
-	static int a_sc_en = 0, a_sc_w = 0, a_sc_h = 0, a_sc_ka = 1;
-	(void)cfg_before;
-	(void)crop_before;
-	(void)cl0;
-	(void)ct0;
-	(void)cr0;
-	(void)cb0;
-	if (!applied_init) {
+
+	if (!applied_init)
+	{
 		applied_cfg = video_config;
 		applied_crop_en = crop_enabled;
 		a_sc_en = scale_enabled;
@@ -1624,12 +1649,21 @@ void render_single_click_items(ImVec2 size)
 		applied_init = 1;
 	}
 	int changed =
-	    memcmp(&applied_cfg, &video_config, sizeof(VideoConfig)) != 0 ||
-	    applied_crop_en != crop_enabled ||
-	    a_sc_en != scale_enabled || a_sc_w != scale_w ||
-	    a_sc_h != scale_h || a_sc_ka != scale_keep_aspect;
-	if ((changed && !igIsAnyItemActive()) || preview_dirty) {
+		memcmp(&applied_cfg, &video_config, sizeof(VideoConfig)) != 0 ||
+		applied_crop_en != crop_enabled ||
+		a_sc_en != scale_enabled || a_sc_w != scale_w ||
+		a_sc_h != scale_h || a_sc_ka != scale_keep_aspect;
+	if ((changed && !igIsAnyItemActive()) || preview_dirty)
+	{
 		preview_dirty = 0;
+		log_info(&logger,
+				 "Edit applied: rotate=%d flip_h=%d flip_v=%d volume=%d "
+				 "mute=%d mono=%d aspect=%.0f:%.0f crop=%d",
+				 video_config.rotate, video_config.flip_h,
+				 video_config.flip_v, video_config.scale_volume,
+				 video_config.mute, video_config.sterio_to_mono,
+				 video_config.aspect_ratio.x, video_config.aspect_ratio.y,
+				 crop_enabled);
 		applied_cfg = video_config;
 		applied_crop_en = crop_enabled;
 		a_sc_en = scale_enabled;
@@ -1640,38 +1674,38 @@ void render_single_click_items(ImVec2 size)
 	}
 
 	export_poll();
-	/* igSetCursorPosY(igGetWindowHeight() - 50 - */
-	/* 		igGetStyle()->WindowPadding.y); */
 
-    static double pre_f = 0.0;
-	if (export_active()) {
+	// Row 2: Render button or progress bar
+	if (export_active())
+	{
 		double f = export_fraction();
-		if (f < pre_f) f = pre_f;
-		else pre_f = f;
+		if (f < pre_f)
+			f = pre_f;
+		else
+			pre_f = f;
 		char ov[32];
-		/* snprintf(ov, sizeof(ov), "%.0f%%", f * 100.0); */
-
 		int p = (int)(f * 100.0 + 0.5);
 		snprintf(ov, sizeof(ov), "%d%%", p);
-
 
 		float cancel_w = 100.0f;
 		float bar_w = igGetContentRegionAvail().x - cancel_w - spacing;
 		if (bar_w < 50.0f)
 			bar_w = 50.0f;
-		igProgressBar((float)f, (ImVec2){bar_w,0}, ov);
+		igProgressBar((float)f, (ImVec2){bar_w, 0}, ov);
 		igSameLine(0.0f, spacing);
-		//cancle button
 		if (igButton("X", (ImVec2){cancel_w, 0}))
 			export_request_cancel();
-	} else if (igButton("Render", (ImVec2){-FLT_MIN, 0})) {
-		if (current_video_path[0]) {
-				pre_f = 0.0f;
+	}
+	else if (igButton("Render", (ImVec2){-FLT_MIN, 0}))
+	{
+		if (current_video_path[0])
+		{
+			pre_f = 0.0f;
 			float dur =
-			    vp ? (float)vp_engine_duration(vp->eng) : 0.0f;
+				vp ? (float)vp_engine_duration(vp->eng) : 0.0f;
 			float te = (trim_end > 0.0f) ? trim_end : dur;
 			int has_trim = (trim_start > 0.0f) ||
-				       (trim_end > 0.0f && trim_end < dur);
+						   (trim_end > 0.0f && trim_end < dur);
 			const char *out_dir = out_folder_name;
 			ExportRequest req;
 			memset(&req, 0, sizeof(req));
@@ -1681,13 +1715,14 @@ void render_single_click_items(ImVec2 size)
 			req.duration = dur;
 			req.has_trim = has_trim && should_trim;
 			req.crop_enabled = crop_enabled;
-			if (crop_enabled && src_width > 0 && src_height > 0) {
+			if (crop_enabled && src_width > 0 && src_height > 0)
+			{
 				float sl, st, sr, sb;
 				crop_disp_to_src(crop_l, crop_t, crop_r, crop_b,
-						 video_config.rotate,
-						 video_config.flip_h,
-						 video_config.flip_v, &sl, &st,
-						 &sr, &sb);
+								 video_config.rotate,
+								 video_config.flip_h,
+								 video_config.flip_v, &sl, &st,
+								 &sr, &sb);
 				req.crop_x = (int)(sl * src_width);
 				req.crop_y = (int)(st * src_height);
 				req.crop_w = (int)((sr - sl) * src_width) & ~1;
@@ -1698,30 +1733,32 @@ void render_single_click_items(ImVec2 size)
 			req.scale_h = scale_h;
 			req.scale_keep_aspect = scale_keep_aspect;
 			ve_copy(req.thumbnail, sizeof(req.thumbnail),
-				add_thumbnail_path);
+					add_thumbnail_path);
 			ve_copy(req.subtitle, sizeof(req.subtitle),
-				add_subtitle_path);
+					add_subtitle_path);
 			ve_copy(req.subtitle_lang, sizeof(req.subtitle_lang),
-				add_subtitle_lang);
+					add_subtitle_lang);
 			req.remove_sub_enabled = remove_sub_enabled;
 			req.remove_sub_index = remove_sub_index;
 			req.n_drop_audio = 0;
 			for (int i = 0; i < audio_track_count &&
-					req.n_drop_audio < 16;
-			     i++)
+							req.n_drop_audio < 16;
+				 i++)
 				if (audio_removed[i])
 					req.drop_audio_index
-					    [req.n_drop_audio++] =
-					    audio_tracks[i].index;
+						[req.n_drop_audio++] =
+						audio_tracks[i].index;
 			jh_generate_log();
+			log_info(&logger, "Export started: %s",
+					 current_video_path);
 			export_start(current_video_path, out_dir, &req);
-		} else {
+		}
+		else
+		{
 			error_title = "No video";
 			error_message = "Load a video before rendering.";
 		}
 	}
-		
-	igEndGroup();
 }
 typedef enum { IMAGE, VIDEO, UNKNOWN } FileType;
 FileType check_file_type(const char *path)
@@ -1941,53 +1978,75 @@ int main(int argc, char *argv[])
 	// just an extra window hint for resize
 	glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 	float main_scale = ImGui_ImplGlfw_GetContentScaleForMonitor(
-	    glfwGetPrimaryMonitor()); // Valid on GLFW 3.3+ only
-	window =
-	    glfwCreateWindow((int)(WIDTH * 16),
-			     (int)(HEIGHT * 9), APP_TITLE, NULL, NULL);
+		glfwGetPrimaryMonitor()); // Valid on GLFW 3.3+ only
+	GLFWmonitor *primary_mon = glfwGetPrimaryMonitor();
+	int mon_x = 0, mon_y = 0, mon_w = 0, mon_h = 0;
+	if (primary_mon)
+		glfwGetMonitorWorkarea(primary_mon, &mon_x, &mon_y, &mon_w, &mon_h);
 
-	if (!window) {
+	int win_w = (int)(WIDTH * 16);
+	int win_h = (int)(HEIGHT * 9);
+	if (mon_w > 0 && win_w > mon_w)
+		win_w = mon_w;
+	if (mon_h > 0 && win_h > mon_h - 20)
+		win_h = mon_h - 20;
+
+	if (argc >= 3)
+	{
+		int arg_w = atoi(argv[1]);
+		int arg_h = atoi(argv[2]);
+		if (arg_w >= 640 && arg_h >= 480)
+		{
+			win_w = arg_w;
+			win_h = arg_h;
+		}
+	}
+	window =
+		glfwCreateWindow(win_w, win_h, APP_TITLE, NULL, NULL);
+
+	if (window && primary_mon && mon_w > 0 && mon_h > 0)
+	{
+		int pos_x = mon_x + (mon_w - win_w) / 2;
+		int pos_y = mon_y + (mon_h - win_h) / 2;
+		if (pos_y < mon_y)
+			pos_y = mon_y;
+		glfwSetWindowPos(window, pos_x, pos_y);
+	}
+
+	if (!window)
+	{
 		printf("Failed to create window! Terminating!\n");
 		glfwTerminate();
 		return -1;
 	}
 
 #if defined(_WIN32) && defined(DWMWA_USE_IMMERSIVE_DARK_MODE)
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(
-        glfwGetWin32Window(window),
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &dark,
-        sizeof(dark)
-    );
+	BOOL dark = TRUE;
+	DwmSetWindowAttribute(
+		glfwGetWin32Window(window),
+		DWMWA_USE_IMMERSIVE_DARK_MODE,
+		&dark,
+		sizeof(dark));
 #endif
 
-
-
-	glfwSetWindowSizeLimits(window, WIDTH * 16, HEIGHT * 9,GLFW_DONT_CARE, GLFW_DONT_CARE);
-	glfwSetWindowAspectRatio(window, 16, 9);
+	/* Allow the window to resize freely with the display/work area. */
+	glfwSetWindowSizeLimits(window,
+							640, 480,
+							GLFW_DONT_CARE,
+							GLFW_DONT_CARE);
+	// glfwSetWindowAspectRatio(window, 16, 9);
 	glfwMakeContextCurrent(window);
 	gladLoadGL(glfwGetProcAddress);
 
-
-
-GLFWimage icon[1];
+	GLFWimage icon[1];
 #include "app_icon.h"
-icon[0].pixels = stbi_load_from_memory(asset_AppIcon_5_png,asset_AppIcon_5_png_len,&icon[0].width, &icon[0].height, NULL, 4);
+	icon[0].pixels = stbi_load_from_memory(asset_AppIcon_5_png, asset_AppIcon_5_png_len, &icon[0].width, &icon[0].height, NULL, 4);
 
-if (icon[0].pixels)
-{
-    glfwSetWindowIcon(window, 1, icon);
-    stbi_image_free(icon[0].pixels);
-}
-
-
-
-
-
-
-
-
+	if (icon[0].pixels)
+	{
+		glfwSetWindowIcon(window, 1, icon);
+		stbi_image_free(icon[0].pixels);
+	}
 
 	// enable vsync
 	glfwSwapInterval(1);
@@ -1998,17 +2057,17 @@ if (icon[0].pixels)
 	// set docking
 	ImGuiIO *ioptr = igGetIO();
 	ioptr->ConfigFlags |=
-	    ImGuiConfigFlags_NavEnableKeyboard; // Enable Keyboard Controls
+		ImGuiConfigFlags_NavEnableKeyboard; // Enable Keyboard Controls
 	ImGuiStyle *style = igGetStyle();
 	ImGuiStyle_ScaleAllSizes(
-	    style,
-	    main_scale); // Bake a fixed style scale. (until we have a solution
+		style,
+		main_scale);				  // Bake a fixed style scale. (until we have a solution
 	style->FontScaleDpi = main_scale; // Set initial font scale. (using
 #if GLFW_VERSION_MAJOR >= 3 && GLFW_VERSION_MINOR >= 3
 	ioptr->ConfigDpiScaleFonts =
-	    true; // [Experimental] Automatically overwrite style.FontScaleDpi
+		true; // [Experimental] Automatically overwrite style.FontScaleDpi
 	ioptr->ConfigDpiScaleViewports =
-	    true; // [Experimental] Scale Dear ImGui and Platform Windows when
+		true; // [Experimental] Scale Dear ImGui and Platform Windows when
 #endif
 	ImGui_ImplGlfw_InitForOpenGL(window, true);
 	ImGui_ImplOpenGL3_Init(glsl_version);
@@ -2027,154 +2086,231 @@ if (icon[0].pixels)
 	/*     ioptr->Fonts, "asset/fonts/icomoon.ttf", 16.0f, icon_cfg, NULL); */
 	/* ImFontConfig_destroy(icon_cfg); */
 
+	logger_init(&logger, "vpt_log.txt");
+	log_info(&logger, "App started");
+	const float ui_font_size = 16.0f;
+	const float icon_font_size = ui_font_size * 0.75f; /* relative; tune 0.7-0.8 */
 
-logger_init(&logger,"vpt_log.txt");
-const float ui_font_size   = 16.0f;
-const float icon_font_size = ui_font_size * 0.75f;  /* relative; tune 0.7–0.8 */
+	ImFontConfig *font_cfg = ImFontConfig_ImFontConfig();
+	font_cfg->SizePixels = ui_font_size;
+	ImFontAtlas_AddFontDefault(ioptr->Fonts, font_cfg);
+	ImFontConfig_destroy(font_cfg);
 
-ImFontConfig *font_cfg = ImFontConfig_ImFontConfig();
-font_cfg->SizePixels = ui_font_size;
-ImFontAtlas_AddFontDefault(ioptr->Fonts, font_cfg);
-ImFontConfig_destroy(font_cfg);
+	ImFontConfig *icon_cfg = ImFontConfig_ImFontConfig();
+	icon_cfg->MergeMode = true;
+	icon_cfg->PixelSnapH = true;
+	icon_cfg->GlyphOffset.y = 0.3f;
+	icon_cfg->GlyphMinAdvanceX = icon_font_size;
+	icon_cfg->FontDataOwnedByAtlas = false;
 
-ImFontConfig *icon_cfg = ImFontConfig_ImFontConfig();
-icon_cfg->MergeMode        = true;
-icon_cfg->PixelSnapH       = true;
-icon_cfg->GlyphOffset.y = 0.3f;
-icon_cfg->GlyphMinAdvanceX = icon_font_size;
-icon_cfg->FontDataOwnedByAtlas = false;
+	icon_font = ImFontAtlas_AddFontFromMemoryTTF(ioptr->Fonts, icomoon_ttf, icomoon_ttf_len, icon_font_size, icon_cfg, NULL);
+	ImFontConfig_destroy(icon_cfg);
 
-icon_font = ImFontAtlas_AddFontFromMemoryTTF(ioptr->Fonts, icomoon_ttf, icomoon_ttf_len, icon_font_size,icon_cfg, NULL);
-ImFontConfig_destroy(icon_cfg);
-
-
-
-	
 	ImVec4 clearColor;
 	clearColor.x = 0.45f;
 	clearColor.y = 0.55f;
 	clearColor.z = 0.60f;
 	clearColor.w = 1.00f;
 	glfwSetDropCallback(window, drop_callback);
-	if (vp) {
+	if (argc >= 2)
+	{
+		const char *init_file = NULL;
+		if (argc == 2 && os_isfile(argv[1]))
+			init_file = argv[1];
+		else if (argc >= 4 && os_isfile(argv[3]))
+			init_file = argv[3];
+		if (init_file)
+			drop_callback(window, 1, &init_file);
+	}
+	if (vp)
+	{
 		vp_engine_pause(vp->eng);
 		vp_engine_seek(vp->eng, 0.0,
-			       true); /* paused on the first frame at startup */
+					   true); /* paused on the first frame at startup */
 	}
-
 
 	style->WindowRounding = 0.0f;
 	style->FrameRounding = 10.0f;
 	style->GrabRounding = 10.0f;
 	style->TabRounding = 5.0f;
 
-
-	while (!glfwWindowShouldClose(window)) {
+	while (!glfwWindowShouldClose(window))
+	{
 		glfwPollEvents();
 		// start imgui frame
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		igNewFrame();
-		if(vp && !ioptr->WantTextInput)
-				handle_shortcut();
-
+		if (vp && !ioptr->WantTextInput)
+			handle_shortcut();
 
 		ImGuiViewport *viewport = igGetMainViewport();
 		igSetNextWindowPos(viewport->Pos, ImGuiCond_Always,
-				   (ImVec2){0, 0});
+						   (ImVec2){0, 0});
 		igSetNextWindowSize(viewport->Size, ImGuiCond_Always);
 		{
 			igBegin("main_window", NULL,
-				ImGuiWindowFlags_NoResize |
-				    ImGuiWindowFlags_NoCollapse |
-				    ImGuiWindowFlags_NoTitleBar |
-				    ImGuiWindowFlags_NoScrollbar);
-			if (igBeginTabBar("Tabs", 0)) {
-				if (igBeginTabItem("Single Click", NULL, 0)) {
-					const int w = 300;
-#if 0
-					jh_drag_and_drop_area(
-					    (ImVec2){
-						igGetContentRegionAvail().x -
-						    w - 10,
-						470},
-					    THUMBNAIL_SIZE, 0xFF1A1A1A, 0xFF2D2D2D);
-					igSameLine(0.0f, -1.0f);
-#endif
-					igBeginGroup();
-					vp_render(vp,
-						  igGetContentRegionAvail().x -
-						      w - 10,
-						  470);
-					igEndGroup();
-					igSameLine(0.0f, -1.0f);
-					igBeginDisabled(!vp);
-					render_single_click_items((ImVec2){w, 0});
-					igEndDisabled();
-					/* Crop overlay LAST: it draws via the
-					   window draw list and positions its
-					   handles with absolute screen coords, so
-					   keeping it out of the two-column flow
-					   above stops it from dragging the panel's
-					   bottom section up over the player. */
-					if (crop_enabled && g_preview_has_img) {
-						ImVec2 save =
-						    igGetCursorScreenPos();
-						crop_widget(
-						    g_preview_img_min,
-						    (ImVec2){g_preview_img_max.x -
-								 g_preview_img_min
-								     .x,
-							     g_preview_img_max.y -
-								 g_preview_img_min
-								     .y},
-						    g_preview_angle,
-						    g_preview_box_min,
-						    g_preview_box_max, false);
-						igSetCursorScreenPos(save);
+					ImGuiWindowFlags_NoResize |
+						ImGuiWindowFlags_NoCollapse |
+						ImGuiWindowFlags_NoTitleBar |
+						ImGuiWindowFlags_NoScrollbar);
+			ImVec2 avail = igGetContentRegionAvail();
+			float spacing_y = igGetStyle()->ItemSpacing.y;
+			float spacing_x = igGetStyle()->ItemSpacing.x;
+			float frame_h = igGetFrameHeight();
+			float pad_y = igGetStyle()->WindowPadding.y;
+			float win_h = igGetWindowHeight();
+
+			static int local_main_reset_seq = -1;
+			int do_reset = (local_main_reset_seq != app_reset_seq);
+			local_main_reset_seq = app_reset_seq;
+
+			/* Reserve the footer's actual height before calculating Main Content height */
+			float footer_h = 2.0f * frame_h + spacing_y + pad_y * 2.0f + 4.0f;
+			float main_content_h = avail.y - footer_h - spacing_y;
+			if (main_content_h < 100.0f)
+				main_content_h = 100.0f;
+
+			/* --- 1. MAIN CONTENT (true sibling, fills remaining vertical space above footer) --- */
+			igBeginChild_Str("##main_content", (ImVec2){0, main_content_h}, 0, 0);
+			{
+				if (igBeginTabBar("Tabs", 0))
+				{
+					if (igBeginTabItem("Single Click", NULL, 0))
+					{
+						ImVec2 mc_avail = igGetContentRegionAvail();
+
+						/* Space needed by Timeline and Tools below the top section: */
+						float trim_tl_h = 50.0f;
+						float audio_tl_h = frame_h;
+						if (vp && audio_track_count > 0)
+						{
+							int vis = audio_track_count < AUDIO_TL_MAX_VISIBLE_ROWS
+										  ? audio_track_count
+										  : AUDIO_TL_MAX_VISIBLE_ROWS;
+							audio_tl_h = vis * (23.0f + spacing_y) + spacing_y;
+						}
+
+						float tool_btn_w = (mc_avail.x - 6.0f * spacing_x) / 7.0f;
+						float tool_btn_h = tool_btn_w * 0.35f;
+						if (tool_btn_h < 36.0f)
+							tool_btn_h = 36.0f;
+						if (tool_btn_h > 65.0f)
+							tool_btn_h = 65.0f;
+						float tools_h = tool_btn_h;
+						if (add_thumbnail_path[0] || add_subtitle_path[0] || remove_sub_enabled)
+							tools_h += frame_h + spacing_y;
+
+						float bottom_needed_h = trim_tl_h + spacing_y + audio_tl_h + spacing_y + tools_h;
+
+						/* Vertical space available for top section (preview + right controls) */
+						float avail_top_h = mc_avail.y - bottom_needed_h - spacing_y;
+						if (avail_top_h < 120.0f)
+							avail_top_h = 120.0f;
+
+						/* Right control panel width, dynamically calculated so its square buttons exactly match available top height */
+						float right_w = (avail_top_h - frame_h - 4.0f * spacing_y + 2.5f * spacing_x) / 1.5f;
+						if (mc_avail.x > 0.0f && right_w > mc_avail.x * 0.38f)
+							right_w = mc_avail.x * 0.38f;
+						if (right_w < 260.0f && mc_avail.x >= 500.0f)
+							right_w = 260.0f;
+
+						float preview_w = mc_avail.x - right_w - spacing_x;
+						if (preview_w < 100.0f)
+							preview_w = 100.0f;
+
+						/* Transport bar inside vp_render */
+						float transport_h = vp ? (2.0f * frame_h + 2.0f * spacing_y + 4.0f) : 0.0f;
+						float max_preview_h = avail_top_h - transport_h;
+						if (max_preview_h < 50.0f)
+							max_preview_h = 50.0f;
+
+						/* Preview container height matches top section so bottom aligns with right controls */
+						float preview_h = max_preview_h;
+
+						/* Preview */
+						igBeginGroup();
+						vp_render(vp, preview_w, preview_h);
+						igEndGroup();
+
+						igSameLine(0.0f, spacing_x);
+
+						/* Right Controls ΓÇö height=0: let child auto-size to content */
+						igBeginDisabled(!vp);
+						render_single_click_items((ImVec2){right_w, 0});
+						igEndDisabled();
+
+						/* Timeline */
+						render_timeline_section(do_reset);
+
+						/* Tools */
+						render_tools();
+
+						/* Crop overlay */
+						if (crop_enabled && g_preview_has_img)
+						{
+							ImVec2 save =
+								igGetCursorScreenPos();
+							crop_widget(
+								g_preview_img_min,
+								(ImVec2){g_preview_img_max.x -
+											 g_preview_img_min
+												 .x,
+										 g_preview_img_max.y -
+											 g_preview_img_min
+												 .y},
+								g_preview_angle,
+								g_preview_box_min,
+								g_preview_box_max, false);
+							igSetCursorScreenPos(save);
+						}
+						error_dialog_render();
+						igEndTabItem();
 					}
-					error_dialog_render();
-					igEndTabItem();
+
+					if (igBeginTabItem("Convert", NULL, 0))
+					{
+						igEndTabItem();
+					}
+
+					if (igBeginTabItem("Repair", NULL, 0))
+					{
+						igText("Content of Tab 2");
+						igEndTabItem();
+					}
+
+					if (igBeginTabItem(i_vpu_icon_settings, NULL, 0))
+					{
+						igText("WIP work in progress");
+						igEndTabItem();
+					}
+
+					if (igBeginTabItem(i_info, NULL, 0))
+					{
+						igText("WIP work in progress");
+						igEndTabItem();
+					}
+					igEndTabBar();
 				}
-
-
-
-#if 1
-				if (igBeginTabItem("Convert", NULL, 0)) {
-					/* vp_render(vp, 300, 300); */
-					igEndTabItem();
-				}
-
-
-
-				if (igBeginTabItem("Repair", NULL, 0)) {
-					igText("Content of Tab 2");
-					igEndTabItem();
-				}
-
-
-
-				if (igBeginTabItem(i_vpu_icon_settings,NULL, 0)) {
-					igText("WIP work in progress");
-					igEndTabItem();
-				}
-
-				if (igBeginTabItem(i_info, NULL, 0)) {
-					igText("WIP work in progress");
-					igEndTabItem();
-				}
-#endif
-				igEndTabBar();
 			}
+			igEndChild();
+
+			/* --- 2. FOOTER (true sibling inside main_window, pinned to bottom) --- */
+			igSetCursorPosY(win_h - pad_y - footer_h);
+			igBeginChild_Str("##footer", (ImVec2){0, footer_h}, 0, ImGuiWindowFlags_NoScrollbar);
+			{
+				render_footer_section(do_reset);
+			}
+			igEndChild();
 			igEnd();
 		}
 		// render
 		igRender();
 		glfwMakeContextCurrent(window);
 		glViewport(0, 0, (int)ioptr->DisplaySize.x,
-			   (int)ioptr->DisplaySize.y);
+				   (int)ioptr->DisplaySize.y);
 		glClearColor(clearColor.x, clearColor.y, clearColor.z,
-			     clearColor.w);
+					 clearColor.w);
 		glClear(GL_COLOR_BUFFER_BIT);
 		ImGui_ImplOpenGL3_RenderDrawData(igGetDrawData());
 		glfwSwapBuffers(window);
