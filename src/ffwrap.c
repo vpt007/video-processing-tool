@@ -408,20 +408,25 @@ ff_info *ff_get_video_info(const char *ffprobe, const char *file_name)
 	}
 	size_t outlen;
 	FILE *f = subprocess_stdout(&process);
-	char* stdout_data = ff_slurp__stream(f, &outlen);
-	if(!outlen)
+	char *stdout_data = ff_slurp__stream(f, &outlen);
+	subprocess_destroy(&process);
+	if (!stdout_data || !outlen) {
+		free(stdout_data);
 		return NULL;
+	}
 	ff_info *info = ff_parse_info(stdout_data);
 	free(stdout_data);
 	return info;
 }
 
-// TODO: handle error
-void *ff_get_thumbnail(const char *ffmpeg,size_t sec,const char *file_name,size_t *outlen)
+void *ff_get_thumbnail(const char *ffmpeg, size_t sec, const char *file_name, size_t *outlen)
 {
-	int h = sec / 3600;
-	int m = (sec % 3600) / 60;
-	int s = sec % 60;
+	if (outlen) *outlen = 0;
+	if (!ffmpeg || !file_name || !outlen)
+		return NULL;
+	int h = (int)(sec / 3600);
+	int m = (int)((sec % 3600) / 60);
+	int s = (int)(sec % 60);
 	char time_stamp[64];
 	snprintf(time_stamp, sizeof(time_stamp), "%02d:%02d:%02d", h, m, s);
 	const char *command[] = {
@@ -435,7 +440,16 @@ void *ff_get_thumbnail(const char *ffmpeg,size_t sec,const char *file_name,size_
 	}
 
 	FILE *f = subprocess_stdout(&process);
-	return ff_slurp__stream(f, outlen);
+	void *data = ff_slurp__stream(f, outlen);
+	int exit_code = 0;
+	subprocess_join(&process, &exit_code);
+	subprocess_destroy(&process);
+	if (!data || exit_code != 0) {
+		free(data);
+		*outlen = 0;
+		return NULL;
+	}
+	return data;
 }
 
 void ff_build_cmd(Command *cmd)
@@ -467,46 +481,4 @@ void ff_build_cmd(Command *cmd)
 	}
 }
 
-#if 0
-int main()
-{
-	/* size_t out; */
-	/* unsigned char *c =
-	 * ff_get_thumbnail("/home/main/.bin/ffmpeg","/home/main/programming/guis/video-processing-tool/experiment/input.mp4",&out);
-	 */
-	/* FILE* f = fopen("a.bmp","w"); */
-	/* fwrite(c,1,out,f); */
-	/* fclose(f); */
-	/* CommandBuilder b = {0}; */
-	/* CmdRotate rt = { */
-	/* 	.angle = 180, */
-	/* }	; */
-	/* visit_rotate(&rt,&b); */
-	/* vpush(b.vf,'\0'); */
-	/* puts(b.vf.items); */
-
-	size_t len;
-	ff_info* info = ff_get_video_info("/home/main/.bin/ffprobe",
-				       "/home/main/Videos/t/a.mp4");
-
-	printf("duration: %f\n", info->duration);
-
-	for (int i = 0; i < info->audio_count; i++)
-		printf("audio[%d]: index=%d lang=%s\n", i, info->audio[i].index,
-		       info->audio[i].lang);
-
-	for (int i = 0; i < info->subtitle_count; i++)
-		printf("sub[%d]: index=%d lang=%s\n", i,
-		       info->subtitle[i].index, info->subtitle[i].lang);
-
-	for (int i = 0; i < info->chapter_count; i++)
-		printf("chapter[%d]: %.2f-%.2f %s\n", i,
-		       info->chapters[i].start, info->chapters[i].end,
-		       info->chapters[i].title);
-
-	if (info->thumbnail_stream_index != -1)
-		printf("thumbnail stream: %d\n", info->thumbnail_stream_index);
-	printf("%d %d\n", info->width, info->height);
-	ff_info_free(info);
-}
-#endif
+/* Hardcoded developer smoke-test removed; see Phase 5 test suite. */

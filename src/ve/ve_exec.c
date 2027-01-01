@@ -20,6 +20,7 @@
  * rest of the tool builds with no dependencies.
  */
 #include "ve.h"
+#include "ve_hw.h"
 #include <stdio.h>
 
 #ifdef VE_WITH_LIBAV
@@ -33,6 +34,7 @@
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/samplefmt.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/mem.h>
 #include <string.h>
 #include <math.h>
@@ -45,11 +47,14 @@
 
 static int emit_progress(VeProgressCb cb, void* user, double cur, double total, int* last) {
     if (!cb) return 0;
-    int key = (total > 0) ? (int)(cur / total * 100.0) : (int)cur;
-    if (key == *last) return 0;
+    /* Emit monotonic 0.05% steps (20x finer than 1%) so long videos update
+       progress & ETA smoothly instead of freezing on 1% for 30+ seconds. */
+    int key = (total > 0) ? (int)(cur / total * 2000.0) : (int)(cur * 4.0);
+    if (key <= *last) return 0;
     *last = key;
     double frac = (total > 0) ? cur / total : -1.0;
     if (frac > 1.0) frac = 1.0;
+    if (frac < 0.0 && total > 0) frac = 0.0;
     return cb(user, frac, cur, total) != 0;
 }
 
@@ -225,7 +230,8 @@ static int remux_lossless(const VePlan* p, VeProgressCb cb, void* user, char* er
 
         double tsec = (pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts) * av_q2d(ist->time_base);
         if (p->has_trim && p->trim_end > 0 && tsec > p->trim_end) { av_packet_unref(pkt); break; }
-        if (tsec > 0 && emit_progress(cb, user, tsec, total, &last_pct)) {
+        double cur_p = p->has_trim ? (tsec - p->trim_start) : tsec;
+        if (cur_p > 0 && emit_progress(cb, user, cur_p, total, &last_pct)) {
             av_packet_unref(pkt); cancelled = 1; snprintf(err, errlen, "cancelled by caller"); break;
         }
 
@@ -331,6 +337,13 @@ static int setup_video_xcode(StreamCtx* sc, AVFormatContext* out, const VePlan* 
     sc->is_video = 1;
     if (open_decoder(sc, err, errlen) < 0) return -1;
 
+    const AVCodec* enc = p->vcodec[0] ? avcodec_find_encoder_by_name(p->vcodec) : NULL;
+    if (!enc) enc = avcodec_find_encoder_by_name("libx264");
+    if (!enc) { snprintf(err, errlen, "no suitable video encoder available"); return -1; }
+    bool is_hw = strstr(enc->name, "nvenc") || strstr(enc->name, "qsv") || strstr(enc->name, "amf");
+    enum AVPixelFormat output_fmt = is_hw ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    const char *output_fmt_name = av_get_pix_fmt_name(output_fmt);
+
     enum AVPixelFormat in_pix_fmt = sc->dec->pix_fmt;
     if (in_pix_fmt == AV_PIX_FMT_NONE) in_pix_fmt = AV_PIX_FMT_YUV420P;
 
@@ -370,21 +383,19 @@ static int setup_video_xcode(StreamCtx* sc, AVFormatContext* out, const VePlan* 
         snprintf(sep, sizeof(sep), "%s", (vlen > 0 && p->vf[vlen-1] == ',') ? "" : ",");
     }
     if (p->vf[0])
-        snprintf(chain, sizeof(chain), "%s%s%s%s%sformat=yuv420p",
-                 trim_filt, rot, p->vf, sep, sar_filt);
+        snprintf(chain, sizeof(chain), "%s%s%s%s%sformat=%s",
+                 trim_filt, rot, p->vf, sep, sar_filt, output_fmt_name);
     else
-        snprintf(chain, sizeof(chain), "%s%s%sformat=yuv420p",
-                 trim_filt, rot, sar_filt);
+        snprintf(chain, sizeof(chain), "%s%s%sformat=%s",
+                 trim_filt, rot, sar_filt, output_fmt_name);
 
     if (make_graph(sc, "buffer", args, chain, err, errlen) < 0) return -1;
 
-    const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_H264);
-    if (!enc) { snprintf(err,errlen,"no H.264 encoder (libx264) available"); return -1; }
     sc->enc = avcodec_alloc_context3(enc);
     if (!sc->enc) { snprintf(err,errlen,"encoder alloc"); return -1; }
     sc->enc->width   = av_buffersink_get_w(sc->sink);
     sc->enc->height  = av_buffersink_get_h(sc->sink);
-    sc->enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    sc->enc->pix_fmt = output_fmt;
     sc->enc->time_base = av_buffersink_get_time_base(sc->sink);
     sc->enc->framerate = av_buffersink_get_frame_rate(sc->sink);
     sc->enc->colorspace        = csp;
@@ -392,21 +403,39 @@ static int setup_video_xcode(StreamCtx* sc, AVFormatContext* out, const VePlan* 
     sc->enc->color_primaries   = sc->dec->color_primaries;
     sc->enc->color_trc         = sc->dec->color_trc;
     sc->enc->sample_aspect_ratio = av_buffersink_get_sample_aspect_ratio(sc->sink);
-    av_opt_set(sc->enc->priv_data, "preset", "medium", 0);
 
-    int64_t src_bitrate = sc->ist->codecpar->bit_rate;
-    if (src_bitrate > 0) {
-        sc->enc->bit_rate       = src_bitrate;
-        sc->enc->rc_max_rate    = src_bitrate;
-        sc->enc->rc_min_rate    = src_bitrate;
-        sc->enc->rc_buffer_size = (int)(src_bitrate * 2);
-        av_opt_set(sc->enc->priv_data, "nal-hrd", "cbr", 0);
-    } else {
-        av_opt_set(sc->enc->priv_data, "crf", "18", 0);
-    }
+    const char* preset = p->preset[0] ? p->preset : "medium";
+    ve_hw_apply_opts(sc->enc, enc, preset, p->crf, p->video_bitrate_kbps);
 
     if (out->oformat->flags & AVFMT_GLOBALHEADER) sc->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (avcodec_open2(sc->enc, enc, NULL) < 0) { snprintf(err,errlen,"open H.264 encoder"); return -1; }
+    if (avcodec_open2(sc->enc, enc, NULL) < 0) {
+        /* Automatic CPU fallback if a hardware encoder failed to initialize */
+        if (p->vcodec[0] && strcmp(enc->name, "libx264") != 0) {
+            avcodec_free_context(&sc->enc);
+            enc = avcodec_find_encoder_by_name("libx264");
+            if (!enc) { snprintf(err,errlen,"encoder open failed and no H.264 fallback"); return -1; }
+            sc->enc = avcodec_alloc_context3(enc);
+            if (!sc->enc) { snprintf(err,errlen,"encoder alloc"); return -1; }
+            sc->enc->width   = av_buffersink_get_w(sc->sink);
+            sc->enc->height  = av_buffersink_get_h(sc->sink);
+            /* libx264 accepts NV12 as well as YUV420P. Keep the graph output format. */
+            sc->enc->pix_fmt = output_fmt;
+            sc->enc->time_base = av_buffersink_get_time_base(sc->sink);
+            sc->enc->framerate = av_buffersink_get_frame_rate(sc->sink);
+            sc->enc->colorspace = csp;
+            sc->enc->color_range = range;
+            sc->enc->sample_aspect_ratio = av_buffersink_get_sample_aspect_ratio(sc->sink);
+            ve_hw_apply_opts(sc->enc, enc, preset, p->crf, p->video_bitrate_kbps);
+            if (out->oformat->flags & AVFMT_GLOBALHEADER) sc->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            if (avcodec_open2(sc->enc, enc, NULL) < 0) {
+                snprintf(err,errlen,"open video encoder (and H.264 fallback) failed");
+                return -1;
+            }
+        } else {
+            snprintf(err,errlen,"open video encoder '%s' failed", enc->name);
+            return -1;
+        }
+    }
 
     sc->ost = avformat_new_stream(out, NULL);
     if (!sc->ost) { snprintf(err,errlen,"new stream"); return -1; }
@@ -441,20 +470,28 @@ static int setup_audio_xcode(StreamCtx* sc, AVFormatContext* out, const VePlan* 
 
     if (make_graph(sc, "abuffer", args, chain, err, errlen) < 0) return -1;
 
-    const AVCodec* enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
-    if (!enc) { snprintf(err,errlen,"no AAC encoder available"); return -1; }
+    const AVCodec* enc = NULL;
+    if (p->acodec[0])
+        enc = avcodec_find_encoder_by_name(p->acodec);
+    if (!enc)
+        enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!enc) { snprintf(err,errlen,"no suitable audio encoder available"); return -1; }
     sc->enc = avcodec_alloc_context3(enc);
     if (!sc->enc) { snprintf(err,errlen,"encoder alloc"); return -1; }
     sc->enc->sample_fmt  = AV_SAMPLE_FMT_FLTP;
     sc->enc->sample_rate = av_buffersink_get_sample_rate(sc->sink);
     av_buffersink_get_ch_layout(sc->sink, &sc->enc->ch_layout);
 
-    int64_t src_bitrate = sc->ist->codecpar->bit_rate;
-    sc->enc->bit_rate = (src_bitrate > 0) ? src_bitrate : 192000;
+    if (p->audio_bitrate_kbps > 0) {
+        sc->enc->bit_rate = (int64_t)p->audio_bitrate_kbps * 1000LL;
+    } else {
+        int64_t src_bitrate = sc->ist->codecpar->bit_rate;
+        sc->enc->bit_rate = (src_bitrate > 0) ? src_bitrate : 192000;
+    }
 
     sc->enc->time_base   = (AVRational){1, sc->enc->sample_rate};
     if (out->oformat->flags & AVFMT_GLOBALHEADER) sc->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (avcodec_open2(sc->enc, enc, NULL) < 0) { snprintf(err,errlen,"open AAC encoder"); return -1; }
+    if (avcodec_open2(sc->enc, enc, NULL) < 0) { snprintf(err,errlen,"open audio encoder '%s' failed", enc->name); return -1; }
 
     if (sc->enc->frame_size > 0)
         av_buffersink_set_frame_size(sc->sink, sc->enc->frame_size);
@@ -583,7 +620,8 @@ static int transcode(const VePlan* p, VeProgressCb cb, void* user, char* err, in
     while (av_read_frame(in, pkt) >= 0) {
         StreamCtx* sc = &S[pkt->stream_index];
         double ts = (pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts) * av_q2d(sc->ist->time_base);
-        if (ts > 0 && emit_progress(cb, user, ts, total, &last_pct)) {
+        double cur_p = p->has_trim ? (ts - p->trim_start) : ts;
+        if (cur_p > 0 && emit_progress(cb, user, cur_p, total, &last_pct)) {
             av_packet_unref(pkt); cancelled = 1; snprintf(err, errlen, "cancelled by caller"); break;
         }
         if (sc->mode == S_DROP) { av_packet_unref(pkt); continue; }

@@ -31,8 +31,35 @@
 #include "icon_moon.h"
 #include "icon_font.h"
 #include "os.c"
+#include "app_paths.h"
+#include "ui/ui_theme.h"
+#include "ui/ui_prefs.h"
+#include "ui/ui_keybinds.h"
 #include "vp_thumb.c"
 #include "thumb_strip.c"
+
+static UIPrefs g_prefs;
+static bool g_confirm_remove_popup = false;
+static bool g_export_trigger = false;
+static float g_trim_start = 0.0f;
+static float g_trim_end = 0.0f;
+
+static void open_video_dialog(void);
+static void render_remove_video_popup(void);
+static void render_modal_open(void);
+static void undo_push_state(void);
+static void undo_step(void);
+static void redo_step(void);
+static bool undo_can(void);
+static bool redo_can(void);
+static void format_mmss(double sec, char *out, size_t cap);
+
+const char *export_last_output(void);
+const char *export_active_output(void);
+const char *export_last_hint(void);
+double export_speed_x(void);
+int export_can_retry(void);
+void export_retry_last(void);
 
 #define JRGB(R,G,B) (ImVec4){(float)R/255,(float)G/255,(float)B/255,1.0f}
 #ifdef IMGUI_HAS_IMSTR
@@ -68,6 +95,16 @@ void reset_edit_state(void);
 VPWidget *vp = NULL;
 GLFWwindow *window;
 ImFont *icon_font;
+ImFont *icon_font_big;
+
+static inline float icon_fit_px(ImVec2 btn_size)
+{
+	float h = btn_size.y * 0.66f;
+	float w = btn_size.x * 0.72f;
+	float px = h < w ? h : w;
+	if (px < 18.0f) px = 18.0f;
+	return px;
+}
 
 /* Actual on-screen rectangle of the video image inside the preview box, in
    screen coordinates. Written by vp_render every frame; consumed by the crop
@@ -89,9 +126,11 @@ int    g_preview_has_img = 0;
 #define BIN_FOLDER "bin"
 #define THUMBNAIL_SIZE 400
 #define tooltip(x)                                                             \
-	if (igIsItemHovered(ImGuiHoveredFlags_DelayShort)) {                   \
-		igSetTooltip(x);                                               \
-	}
+	do {                                                                   \
+		if (igIsItemHovered(ImGuiHoveredFlags_DelayShort)) {           \
+			igSetTooltip("%s", (x));                               \
+		}                                                              \
+	} while (0)
 
 
 /* Video Player  widget */
@@ -166,15 +205,34 @@ void vp_render(VPWidget *ctx, float w, float h)
 {
 	if(!ctx){
 		g_preview_has_img = 0;
-		igPushFont(NULL,small_icon_size-20);
-		if(igButton("Drag And Drop Here",(ImVec2){w,h})){
-
-			const char *f =
-	    			tinyfd_openFileDialog("Open Video File", "", 0, NULL, NULL, 0);
-			if (f)
-				drop_callback(window,1,&f);
-		}
-		igPopFont();
+		ImVec2 p0 = igGetCursorScreenPos();
+		ImDrawList *dl_empty = igGetWindowDrawList();
+		ImDrawList_AddRectFilled(dl_empty, p0, (ImVec2){p0.x + w, p0.y + h},
+					 g_theme.tl_header_bg, 8.0f, 0);
+		ImDrawList_AddRect(dl_empty, p0, (ImVec2){p0.x + w, p0.y + h},
+				   g_theme.border_col, 8.0f, 1.5f, 0);
+		const char *headline = "Choose a video to start editing";
+		const char *subline  = "Drop a video here, or use Open Video below";
+		ImVec2 hs = igCalcTextSize(headline, NULL, false, -1.0f);
+		ImVec2 ss = igCalcTextSize(subline, NULL, false, -1.0f);
+		float cy = p0.y + h * 0.5f - 36.0f;
+		igSetCursorScreenPos((ImVec2){p0.x + (w - hs.x) * 0.5f, cy});
+		igTextUnformatted(headline, NULL);
+		igSetCursorScreenPos((ImVec2){p0.x + (w - ss.x) * 0.5f, cy + 26.0f});
+		igTextColored(g_theme.text_muted, "%s", subline);
+		const char *open_lbl = i_folder_open "  Open Video (Ctrl+O)";
+		ImVec2 osz = igCalcTextSize(open_lbl, NULL, false, -1.0f);
+		float bw = osz.x + 52.0f;
+		if (bw < 240.0f) bw = 240.0f;
+		float bh = osz.y + 18.0f;
+		igSetCursorScreenPos((ImVec2){p0.x + (w - bw) * 0.5f, cy + 56.0f});
+		igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.accent);
+		igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.accent_hover);
+		if (igButton(open_lbl, (ImVec2){bw, bh}))
+			open_video_dialog();
+		igPopStyleColor(2);
+		igSetCursorScreenPos(p0);
+		igDummy((ImVec2){w, h});
 		return;
 	}
 	VPEngine *e = ctx->eng;
@@ -217,7 +275,11 @@ void vp_render(VPWidget *ctx, float w, float h)
 	ImVec2 border_p0 = {box_origin.x, box_origin.y};
 	ImVec2 border_p1 = {box_origin.x + box_w, box_origin.y + box_h};
 	ImDrawList_AddRect(dl, border_p0, border_p1, 0xFF888888, 0.0f, 1.0f, 0);
-	igDummy((ImVec2_c){box_w, box_h});
+	igSetNextItemAllowOverlap();
+	if (igInvisibleButton("##video_surface", (ImVec2_c){box_w, box_h}, 0) && !crop_enabled)
+		vp_engine_toggle(e);
+	if (igIsItemHovered(0) && !crop_enabled)
+		igSetMouseCursor(ImGuiMouseCursor_Hand);
 
 
 	double cur = vp_engine_position(e);
@@ -226,28 +288,56 @@ void vp_render(VPWidget *ctx, float w, float h)
 
 	float sval = vp->ui_seek_active ? vp->ui_seek_val : (float)cur;
 
-	if (vp_engine_is_playing(e)) {
-		if (igButton(i_pause"##vp", (ImVec2_c){0, 0}))
-			vp_engine_pause(e);
-	} else {
-		if (igButton(i_play3"##vp", (ImVec2_c){0, 0}))
-			vp_engine_play(e);
+	/* ── Sleek Modern Player Transport Bar ── */
+	bool is_pl = vp_engine_is_playing(e);
+	ImVec2 pb_sz = {38.0f, 34.0f};
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
+	igPushStyleVar_Float(ImGuiStyleVar_FrameRounding, 8.0f);
+	igPushStyleColor_Vec4(ImGuiCol_Button, is_pl ? g_theme.accent : ui_rgba(52, 58, 70, 1.0f));
+	igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.accent_hover);
+	if (igButton(is_pl ? i_pause "##vp" : i_play3 "##vp", pb_sz)) {
+		if (is_pl) vp_engine_pause(e);
+		else       vp_engine_play(e);
 	}
-	igSameLine(0.0f, -1.0f);
-	igSetNextItemWidth(w-32);
-	if (igSliderFloat("##seek", &sval, 0.0f, dur, "%.2f s", 0)) {
-		if (!vp->ui_seek_active) { /* drag start */
+	igPopStyleColor(2);
+	igPopStyleVar(2);
+
+	char cur_s[24], dur_s[24];
+	format_mmss(sval, cur_s, sizeof(cur_s));
+	format_mmss(dur, dur_s, sizeof(dur_s));
+	float time_w = igCalcTextSize("0:00:00", NULL, false, -1.0f).x + 6.0f;
+	float gap_pb = 10.0f;
+	float rail_w = w - pb_sz.x - gap_pb * 3.0f - time_w * 2.0f;
+	if (rail_w < 80.0f) rail_w = 80.0f;
+
+	igSameLine(0.0f, gap_pb);
+	ImVec2 t_pos = igGetCursorScreenPos();
+	igSetCursorScreenPos((ImVec2){t_pos.x, t_pos.y + (pb_sz.y - igGetTextLineHeight()) * 0.5f});
+	igTextUnformatted(cur_s, NULL);
+	igSetCursorScreenPos((ImVec2){t_pos.x + time_w + gap_pb, t_pos.y});
+
+	/* Custom slim scrubber with blue progress fill & crisp circular knob */
+	ImVec2 sp0 = igGetCursorScreenPos();
+	float sh = pb_sz.y;
+	igInvisibleButton("##seek_rail", (ImVec2){rail_w, sh}, 0);
+	bool rail_hovered = igIsItemHovered(0);
+	bool rail_active  = igIsItemActive();
+	ImVec2 mouse = igGetMousePos();
+	float mx_frac = (mouse.x - sp0.x) / rail_w;
+	if (mx_frac < 0.0f) mx_frac = 0.0f;
+	if (mx_frac > 1.0f) mx_frac = 1.0f;
+
+	if (rail_active) {
+		if (!vp->ui_seek_active) {
 			vp->ui_seek_active = 1;
 			vp_engine_scrub_begin(e);
 			vp_engine_pause(e);
 			vp->ui_seek_last_sent = -1.0f;
 			vp->ui_last_seek_t = -1.0;
 		}
-		vp->ui_seek_val = sval;
+		vp->ui_seek_val = mx_frac * dur;
+		sval = vp->ui_seek_val;
 	}
-	/* While dragging, emit FAST (keyframe) seeks throttled to ~25/s so the
-	   decoder isn't flooded with accurate seeks (which causes the video to
-	   hang and trail the audio until the backlog drains). */
 	if (vp->ui_seek_active) {
 		double now = glfwGetTime();
 		if (vp->ui_seek_val != vp->ui_seek_last_sent &&
@@ -258,24 +348,60 @@ void vp_render(VPWidget *ctx, float w, float h)
 			vp->ui_last_seek_t = now;
 		}
 	}
-	if (vp->ui_seek_active && !igIsItemActive()) { /* drag released */
+	if (vp->ui_seek_active && !rail_active) { /* drag/click released */
 		vp->ui_seek_active = 0;
-		vp_engine_seek(e, vp->ui_seek_val, true); /* land exactly */
 		vp_engine_scrub_end(e);
+		vp_engine_seek(e, vp->ui_seek_val, false);
 		vp_engine_play(e);
 	}
 
+	float frac = (dur > 0.0f) ? (sval / dur) : 0.0f;
+	if (frac < 0.0f) frac = 0.0f;
+	if (frac > 1.0f) frac = 1.0f;
+	float cy = sp0.y + sh * 0.5f;
+	float rh = (rail_hovered || rail_active) ? 4.0f : 3.0f;
+	float kx = sp0.x + frac * rail_w;
+	float kr = rail_active ? 8.0f : (rail_hovered ? 7.5f : 6.0f);
 
-	/* igSameLine(0.0f, -1.0f); */
-	igText(os_path_basename(current_video_path));
-	igPushStyleColor_Vec4(ImGuiCol_Button, (ImVec4){1.0f, 0.0f, 0.0f, 1.0f});
-	if(igButton(i_fire" Remove Video",(ImVec2){0,0})){
-		vp_destroy(ctx);
-		vp = NULL;
-		reset_edit_state();
-		/* refresh_video_info(); */
+	ImDrawList_AddRectFilled(dl, (ImVec2){sp0.x, cy - rh}, (ImVec2){sp0.x + rail_w, cy + rh},
+				 IM_COL32(58, 64, 78, 255), rh, 0);
+	if (kx > sp0.x + 1.0f)
+		ImDrawList_AddRectFilled(dl, (ImVec2){sp0.x, cy - rh}, (ImVec2){kx, cy + rh},
+					 IM_COL32(66, 138, 245, 255), rh, 0);
+	if (rail_hovered && !rail_active) {
+		ImDrawList_AddLine(dl, (ImVec2){sp0.x + mx_frac * rail_w, cy - rh - 3.0f},
+				   (ImVec2){sp0.x + mx_frac * rail_w, cy + rh + 3.0f},
+				   IM_COL32(255, 255, 255, 110), 1.0f);
+		char hbuf[24];
+		format_mmss(mx_frac * dur, hbuf, sizeof(hbuf));
+		igSetTooltip("%s", hbuf);
+		igSetMouseCursor(ImGuiMouseCursor_Hand);
 	}
-	igPopStyleColor(1);
+	ImDrawList_AddCircleFilled(dl, (ImVec2){kx, cy}, kr, IM_COL32(66, 138, 245, 255), 16);
+	ImDrawList_AddCircle(dl, (ImVec2){kx, cy}, kr, IM_COL32(255, 255, 255, 220), 16, 1.5f);
+
+	igSetCursorScreenPos((ImVec2){sp0.x + rail_w + gap_pb, t_pos.y + (pb_sz.y - igGetTextLineHeight()) * 0.5f});
+	igTextColored(g_theme.text_muted, "%s", dur_s);
+	igSetCursorScreenPos((ImVec2){box_origin.x, t_pos.y + pb_sz.y + igGetStyle()->ItemSpacing.y});
+
+
+	igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.danger);
+	igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.danger_hover);
+	if (igButton(i_fire " Remove Video", (ImVec2){0, 0})) {
+		g_confirm_remove_popup = true;
+	}
+	igPopStyleColor(2);
+	igSameLine(0.0f, 12.0f);
+	const char *vname = os_path_basename(current_video_path);
+	const char *vdisp = vname ? vname : current_video_path;
+	ImVec2 vn_pos = igGetCursorScreenPos();
+	float vn_max_x = box_origin.x + box_w;
+	ImDrawList_PushClipRect(dl, (ImVec2){vn_pos.x, vn_pos.y},
+				(ImVec2){vn_max_x, vn_pos.y + 28.0f}, true);
+	igTextUnformatted(vdisp, NULL);
+	ImDrawList_PopClipRect(dl);
+	if (igIsItemHovered(0) && vn_pos.x + igCalcTextSize(vdisp, NULL, false, -1.0f).x > vn_max_x)
+		igSetTooltip("%s", vdisp);
 	igPopID();
 }
 
@@ -406,17 +532,32 @@ bool load_texture_from_mem(const void *data, size_t data_size,
 bool load_texture_from_file(const char *file_name, GLuint *out_texture,
 			    int *out_width, int *out_height)
 {
+	if (!file_name || !out_texture) return false;
 	FILE *f = fopen(file_name, "rb");
 	if (f == NULL)
 		return false;
-	fseek(f, 0, SEEK_END);
-	size_t file_size = (size_t)ftell(f);
-	if (file_size == -1)
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
 		return false;
+	}
+	long pos = ftell(f);
+	if (pos <= 0) {
+		fclose(f);
+		return false;
+	}
+	size_t file_size = (size_t)pos;
 	fseek(f, 0, SEEK_SET);
 	void *file_data = malloc(file_size);
-	fread(file_data, 1, file_size, f);
+	if (!file_data) {
+		fclose(f);
+		return false;
+	}
+	size_t got = fread(file_data, 1, file_size, f);
 	fclose(f);
+	if (got != file_size) {
+		free(file_data);
+		return false;
+	}
 	bool ret = load_texture_from_mem(file_data, file_size, out_texture,
 					 out_width, out_height);
 	free(file_data);
@@ -430,15 +571,50 @@ void error_dialog_render()
 	if (!error_title)
 		error_title = "Error";
 	igOpenPopup_Str(error_title, 0);
-	ImGuiViewport *vp = igGetMainViewport();
-	ImVec2 center = {vp->WorkPos.x + vp->WorkSize.x * 0.5f,
-			 vp->WorkPos.y + vp->WorkSize.y * 0.5f};
+	ImGuiViewport *mv = igGetMainViewport();
+	ImVec2 center = {mv->WorkPos.x + mv->WorkSize.x * 0.5f,
+			 mv->WorkPos.y + mv->WorkSize.y * 0.5f};
 	igSetNextWindowPos(center, ImGuiCond_Always, (ImVec2){0.5f, 0.5f});
+	igSetNextWindowSizeConstraints((ImVec2){360.0f, 0.0f}, (ImVec2){640.0f, 420.0f}, NULL, NULL);
 	if (igBeginPopupModal(error_title, NULL,
 			      ImGuiWindowFlags_AlwaysAutoResize)) {
-		igText(error_message);
+		igPushTextWrapPos(igGetCursorPosX() + 480.0f);
+		igTextUnformatted(error_message, NULL);
+		const char *hint = export_last_hint();
+		if (hint && hint[0]) {
+			igSpacing();
+			igTextColored(g_theme.text_muted, "%s", hint);
+		}
+		igPopTextWrapPos();
 		igSpacing();
-		if (igButton("OK", (ImVec2){120, 0})) {
+
+		bool is_ok = (strcmp(error_title, "Export complete") == 0);
+		bool is_fail = (strcmp(error_title, "Export failed") == 0 ||
+				strcmp(error_title, "Insufficient disk space") == 0);
+		if (is_ok && export_last_output()[0]) {
+			if (igButton(i_folder_open " Open Folder", (ImVec2){140, 0})) {
+				os_open_folder_for_file(export_last_output());
+			}
+			igSameLine(0, 8);
+		}
+		if (is_fail) {
+			if (igButton("Copy Error", (ImVec2){110, 0})) {
+				igSetClipboardText(error_message);
+			}
+			igSameLine(0, 8);
+			if (export_can_retry()) {
+				if (igButton("Retry", (ImVec2){90, 0})) {
+					igCloseCurrentPopup();
+					error_title = NULL;
+					error_message = NULL;
+					export_retry_last();
+					igEndPopup();
+					return;
+				}
+				igSameLine(0, 8);
+			}
+		}
+		if (igButton("OK", (ImVec2){100, 0})) {
 			igCloseCurrentPopup();
 			error_title = NULL;
 			error_message = NULL;
@@ -527,26 +703,16 @@ void rebuild_preview_filters(void)
 
 	vp_engine_set_vf(e, vf[0] ? vf : NULL);
 
-	char af[JH_BUFFER_MAX];
-	int m = 0;
-	af[0] = 0;
-	if (video_config.mute) {
-		vp_engine_set_muted(e, true);
-	} else {
-		vp_engine_set_muted(e, false);
-		if (video_config.scale_volume != 0) {
-			float v =
-			    1.0f + (float)video_config.scale_volume / 100.0f;
-			if (v < 0.0f)
-				v = 0.0f;
-			m += snprintf(af + m, sizeof(af) - m, "volume=%.3f", v);
-		}
-		if (video_config.sterio_to_mono)
-			m += snprintf(af + m, sizeof(af) - m,
-				      "%saformat=channel_layouts=mono",
-				      m ? "," : "");
-	}
-	vp_engine_set_af(e, af[0] ? af : NULL);
+	/* Apply mute, volume, and stereo-to-mono directly in the live audio callback
+	   (zero filtergraph rebuild, zero ring flush, zero clock jump / 2x burst).
+	   Export still uses video_config.scale_volume & sterio_to_mono via FFmpeg. */
+	vp_engine_set_muted(e, video_config.mute != 0);
+	float live_vol = 1.0f + (float)video_config.scale_volume / 100.0f;
+	if (live_vol < 0.0f) live_vol = 0.0f;
+	if (live_vol > 4.0f) live_vol = 4.0f;
+	vp_engine_set_volume(e, live_vol);
+	vp_engine_set_mono(e, video_config.sterio_to_mono != 0);
+	vp_engine_set_af(e, NULL);
 }
 
 void set_rotation(int angle) { video_config.rotate = angle; }
@@ -619,11 +785,10 @@ typedef struct {
 bool jh_chk_button(const char *label, bool *status, ImVec2 size)
 {
 	if (*status) {
-			if(vp)
-				igPushStyleColor_Vec4(ImGuiCol_Button,JRGB(22.0f,222.0f,53.0f));
+		if (vp)
+			igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.accent);
 		else
-				igPushStyleColor_Vec4(ImGuiCol_Button, (ImVec4){0.3f, 0.3f, 0.3f, 1.0f});
-
+			igPushStyleColor_Vec4(ImGuiCol_Button, (ImVec4){0.35f, 0.37f, 0.42f, 1.0f});
 	}
 	bool clicked = igButton(label, size);
 	if (*status) {
@@ -639,8 +804,7 @@ bool jh_radio_button(const char *label, int *v, int id, ImVec2 size)
 {
 	bool is_selected = (*v == id);
 	if (is_selected) {
-
-		igPushStyleColor_Vec4(ImGuiCol_Button,JRGB(22.0f,222.0f,53.0f));
+		igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.accent);
 	}
 	bool clicked = igButton(label, size);
 	if (is_selected) {
@@ -703,6 +867,7 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 {
 	static int dragging = 0;
 	static float drag_offset = 0.0f;
+	static float scrub_t = 0.0f;
 	ImDrawList *dl = igGetWindowDrawList();
 	ImVec2 pos = igGetCursorScreenPos();
 	ImVec2 mouse = igGetMousePos();
@@ -720,6 +885,8 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 	float sx = tx0 + (*trim_start / duration) * tw;
 	float ex = tx0 + (*trim_end / duration) * tw;
 	float min_px = hw * 2 + 4.0f;
+	bool in_track = mouse.x >= tx0 && mouse.x <= tx0 + tw &&
+			mouse.y >= y0 && mouse.y <= y1;
 	bool hit_left = show_trim && mouse.x >= sx - hw && mouse.x <= sx + hw &&
 			mouse.y >= y0 && mouse.y <= y1;
 	bool hit_right = show_trim && mouse.x >= ex - hw && mouse.x <= ex + hw &&
@@ -738,6 +905,9 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 		} else if (hit_body) {
 			dragging = 3;
 			drag_offset = mouse.x - sx;
+		} else if (in_track && vp) {
+			dragging = 4; /* direct timeline playhead scrub/seek */
+			scrub_t = fmaxf(0.0f, fminf(duration, (mouse.x - tx0) / tw * duration));
 		}
 	}
 	if (igIsMouseReleased_Nil(0))
@@ -767,12 +937,17 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 			*trim_start = t;
 			*trim_end = t + len;
 			igSetMouseCursor(ImGuiMouseCursor_ResizeAll);
+		} else if (dragging == 4) {
+			scrub_t = fmaxf(0.0f, fminf(duration, (mouse.x - tx0) / tw * duration));
+			igSetMouseCursor(ImGuiMouseCursor_Hand);
 		}
 	} else if (dragging == 0) {
 		if (hit_left || hit_right)
 			igSetMouseCursor(ImGuiMouseCursor_ResizeEW);
 		else if (hit_body)
 			igSetMouseCursor(ImGuiMouseCursor_ResizeAll);
+		else if (in_track && vp)
+			igSetMouseCursor(ImGuiMouseCursor_Hand);
 	}
 	sx = tx0 + (*trim_start / duration) * tw;
 	ex = tx0 + (*trim_end / duration) * tw;
@@ -859,7 +1034,42 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 			    dl, (ImVec2){ex, y0 + h * 0.5f + (i - 1) * 5.0f}, 2.0f,
 			    0xFF333333, 8);
 	}
+	/* Time ruler ticks along top of filmstrip */
+	if (vp && duration > 0.0f && tw > 240.0f) {
+		int ticks = 4;
+		for (int ti = 0; ti <= ticks; ti++) {
+			float frac = (float)ti / (float)ticks;
+			float tx = tx0 + frac * tw;
+			char lbl[24];
+			format_mmss(frac * duration, lbl, sizeof(lbl));
+			ImVec2 lsz = igCalcTextSize(lbl, NULL, false, -1.0f);
+			float lx = tx - (ti == ticks ? lsz.x + 2.0f : (ti == 0 ? -2.0f : lsz.x * 0.5f));
+			ImDrawList_AddRectFilled(dl, (ImVec2){lx - 2.0f, y0},
+						 (ImVec2){lx + lsz.x + 2.0f, y0 + lsz.y + 1.0f},
+						 IM_COL32(0, 0, 0, 140), 2.0f, 0);
+			ImDrawList_AddText_Vec2(dl, (ImVec2){lx, y0}, IM_COL32(235, 235, 240, 230), lbl, NULL);
+		}
+	}
+
+	/* Live playhead indicator across filmstrip */
+	if (vp && duration > 0.0f) {
+		float cur_t = (dragging == 4) ? scrub_t : (float)vp_engine_position(vp->eng);
+		float xp = tx0 + fmaxf(0.0f, fminf(1.0f, cur_t / duration)) * tw;
+		ImDrawList_AddLine(dl, (ImVec2){xp, y0}, (ImVec2){xp, y1},
+				   IM_COL32(255, 255, 255, 240), 2.0f);
+		ImDrawList_AddTriangleFilled(dl, (ImVec2){xp - 5.0f, y0},
+					     (ImVec2){xp + 5.0f, y0},
+					     (ImVec2){xp, y0 + 7.0f},
+					     IM_COL32(66, 138, 245, 255));
+	}
 	ImDrawList_PopClipRect(dl);
+
+	if (in_track && vp && dragging == 0) {
+		float ht = fmaxf(0.0f, fminf(duration, (mouse.x - tx0) / tw * duration));
+		char hbuf[24];
+		format_mmss(ht, hbuf, sizeof(hbuf));
+		igSetTooltip("%s (click to seek)", hbuf);
+	}
 
 	igSetCursorScreenPos((ImVec2){pos.x + 8.0f,
 				      y0 + (h - igGetTextLineHeight()) * 0.5f});
@@ -868,8 +1078,10 @@ void TimelineTrimWidget(const char *label, float *trim_start, float *trim_end,
 
 	if (out_dragging)
 		*out_dragging = dragging;
-	if (out_scrub)
-		*out_scrub = (dragging == 2) ? *trim_end : *trim_start;
+	if (out_scrub) {
+		if (dragging == 4) *out_scrub = scrub_t;
+		else *out_scrub = (dragging == 2) ? *trim_end : *trim_start;
+	}
 }
 #include "test.c"
 #include "ve_export.c"
@@ -984,13 +1196,13 @@ void wave_tex_reset(void)
 	}
 }
 
+#define AUDIO_TL_ROW_H 38.0f
 #define AUDIO_TL_MAX_VISIBLE_ROWS 3
 
 static void AudioTracksTimeline(float width, float trim_start, float trim_end,
 				float dur)
 {
-	/* const float H = 23.0f, pad = 6.0f, btn = 30.0f; */
-	const float H = 23.0f, pad = 6.0f, btn = 20.0f;
+	const float H = AUDIO_TL_ROW_H, pad = 6.0f, btn = 24.0f;
 	if (dur <= 0.0f)
 		dur = 1.0f;
 	if (!vp || audio_track_count <= 0) {
@@ -1021,10 +1233,15 @@ static void AudioTracksTimeline(float width, float trim_start, float trim_end,
 		bool removed = audio_removed[i];
 		int state = aw_ready(i);
 
-		ImU32 bg = removed ? IM_COL32(38, 38, 42, 255)
-				   : IM_COL32(52, 52, 60, 255);
+		/* Standard NLE audio clip look (slate-teal clip + crisp centered waveform bars) */
+		ImU32 bg = removed ? IM_COL32(30, 32, 38, 255)
+				   : IM_COL32(18, 44, 48, 255);
+		ImU32 border = removed ? IM_COL32(60, 64, 72, 160)
+				       : IM_COL32(46, 128, 122, 185);
 		ImDrawList_AddRectFilled(dl, (ImVec2){x0, o.y},
-					 (ImVec2){x1, o.y + H}, bg, 0, 0);
+					 (ImVec2){x1, o.y + H}, bg, 3.0f, 0);
+		ImDrawList_AddRect(dl, (ImVec2){x0, o.y},
+				   (ImVec2){x1, o.y + H}, border, 3.0f, 1.0f, 0);
 		ImDrawList_AddRectFilled(dl, o, (ImVec2){o.x + TL_HEADER_W,
 							 o.y + H},
 					 IM_COL32(18, 18, 22, 255), 0, 0);
@@ -1032,38 +1249,61 @@ static void AudioTracksTimeline(float width, float trim_start, float trim_end,
 		ImDrawList_PushClipRect(dl, (ImVec2){x0, o.y},
 					(ImVec2){x1, o.y + H}, true);
 
+		float mid_y = o.y + H * 0.5f;
+		ImDrawList_AddLine(dl, (ImVec2){x0, mid_y}, (ImVec2){x1, mid_y},
+				   IM_COL32(255, 255, 255, 28), 1.0f);
+
 		if (state == 1) {
-			if (!g_wave_tex_built[i]) {
-				int npk = 0;
-				const float *pk = aw_peaks(i, &npk);
-				g_wave_tex[i] = build_wave_texture(pk, npk);
-				g_wave_tex_built[i] = 1;
-			}
-			if (g_wave_tex[i]) {
-				ImTextureRef ref = {0};
-				ref._TexID =
-				    (ImTextureID)(uintptr_t)g_wave_tex[i];
+			int npk = 0;
+			const float *pk = aw_peaks(i, &npk);
+			if (pk && npk > 0) {
+				const float bar_step = 3.0f;
+				const float bar_w = 2.0f;
+				int nbars = (int)(ww / bar_step);
+				if (nbars < 1) nbars = 1;
+				float max_amp = H * 0.44f;
 				ImU32 wcol = removed
-						 ? IM_COL32(110, 110, 118, 255)
-						 : IM_COL32(90, 170, 255, 255);
-				ImDrawList_AddImage(
-				    dl, ref, (ImVec2){x0, o.y},
-				    (ImVec2){x1, o.y + H},
-				    (ImVec2){0, 0}, (ImVec2){1, 1}, wcol);
+						 ? IM_COL32(105, 112, 124, 150)
+						 : IM_COL32(58, 204, 168, 235);
+				for (int bi = 0; bi < nbars; bi++) {
+					int k0 = (int)((long long)bi * npk / nbars);
+					int k1 = (int)((long long)(bi + 1) * npk / nbars);
+					if (k1 <= k0) k1 = k0 + 1;
+					if (k1 > npk) k1 = npk;
+					float v = 0.0f;
+					for (int k = k0; k < k1; k++) {
+						if (pk[k] > v) v = pk[k];
+					}
+					if (v < 0.0f) v = 0.0f;
+					if (v > 1.0f) v = 1.0f;
+					float h_half = v * max_amp;
+					if (h_half < 1.0f) h_half = 1.0f;
+					float bx = x0 + bi * bar_step + 0.5f;
+					ImDrawList_AddRectFilled(
+					    dl,
+					    (ImVec2){bx, mid_y - h_half},
+					    (ImVec2){bx + bar_w, mid_y + h_half},
+					    wcol, 0.5f, 0);
+				}
 			}
+		} else if (state == 0) {
+			const char *ld = "Loading audio waveform...";
+			ImVec2 ls = igCalcTextSize(ld, NULL, false, -1.0f);
+			ImDrawList_AddText_Vec2(dl, (ImVec2){x0 + 12.0f, o.y + (H - ls.y) * 0.5f},
+						IM_COL32(150, 175, 172, 180), ld, NULL);
 		}
 
 		if (trim_start > 0.0f) {
 			float xs = x0 + (trim_start / dur) * ww;
 			ImDrawList_AddRectFilled(dl, (ImVec2){x0, o.y},
 						 (ImVec2){xs, o.y + H},
-						 IM_COL32(0, 0, 0, 120), 0, 0);
+						 IM_COL32(0, 0, 0, 130), 0, 0);
 		}
 		if (trim_end > 0.0f && trim_end < dur) {
 			float xe = x0 + (trim_end / dur) * ww;
 			ImDrawList_AddRectFilled(dl, (ImVec2){xe, o.y},
 						 (ImVec2){x1, o.y + H},
-						 IM_COL32(0, 0, 0, 120), 0, 0);
+						 IM_COL32(0, 0, 0, 130), 0, 0);
 		}
 		{
 			float xp = x0 + ((float)pos / dur) * ww;
@@ -1071,43 +1311,48 @@ static void AudioTracksTimeline(float width, float trim_start, float trim_end,
 				ImDrawList_AddLine(
 				    dl, (ImVec2){xp, o.y},
 				    (ImVec2){xp, o.y + H},
-				    IM_COL32(255, 255, 255, 180), 1.0f);
+				    IM_COL32(255, 255, 255, 235), 2.0f);
 		}
 		ImDrawList_PopClipRect(dl);
 
 		igSetCursorScreenPos(
 		    (ImVec2){o.x + pad, o.y + (H - btn) * 0.5f});
 		const char *blab =
-		    removed ? i_music "##rm" : i_vpu_icon_delete_sub "##rm";
+		    removed ? i_volume_mute2 "##rm" : i_volume_medium "##rm";
+		igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0, 0});
 		if (igButton(blab, (ImVec2){btn, btn}))
 			audio_removed[i] = !audio_removed[i];
+		igPopStyleVar(1);
 		tooltip(removed ? "Restore this audio track"
-				: "Remove this audio track");
+				: "Remove / mute this audio track");
 
 		igSetCursorScreenPos(
 		    (ImVec2){o.x + pad + btn + 8,
 			     o.y + (H - igGetTextLineHeight()) * 0.5f});
-		const char *lang = audio_tracks[i].lang[0]
-				       ? audio_tracks[i].lang
-				       : "und";
-		if (removed)
-			igText("%s #%d", lang, audio_tracks[i].index);
-		else if (state == 0)
-			igText("%s #%d \xE2\x80\xA6", lang,
-			       audio_tracks[i].index);
+		if (audio_track_count > 1)
+			igTextColored(removed ? g_theme.text_muted : (ImVec4){1, 1, 1, 1},
+				      "Audio #%d", i + 1);
 		else
-			igText("%s #%d", lang, audio_tracks[i].index);
+			igTextColored(removed ? g_theme.text_muted : (ImVec4){1, 1, 1, 1},
+				      "Audio");
+		const char *lang = (audio_tracks[i].lang[0] && strcmp(audio_tracks[i].lang, "und") != 0)
+				       ? audio_tracks[i].lang
+				       : "unknown";
+		char atip[128];
+		snprintf(atip, sizeof(atip), "Audio track #%d (stream %d, language: %s)%s",
+			 i + 1, audio_tracks[i].index, lang, removed ? " [removed]" : "");
+		if (igIsItemHovered(0))
+			igSetTooltip("%s", atip);
+
 		igSetCursorScreenPos((ImVec2){x0, o.y});
 		if (igInvisibleButton("wave", (ImVec2){ww, H}, 0) && !removed)
 			vp_engine_set_audio_track(vp->eng,
 						  audio_tracks[i].index);
+		if (igIsItemHovered(0) && audio_track_count > 1)
+			igSetTooltip("Click to monitor Audio #%d", i + 1);
 
 		igSetCursorScreenPos(o);
 		igDummy((ImVec2){width, H});
-
-		/* if(video_config.mute){ */
-		/* 	audio_removed[i] = true; */
-		/* } */
 
 		igPopID();
 	}
@@ -1170,68 +1415,113 @@ void render_remove_sub_popup(void)
 	}
 }
 
+#define TOOLS_LABEL_H 20.0f
+
+static float vpt_tools_row_h(float work_h)
+{
+	float h = work_h * 0.080f;
+	if (h < 52.0f) h = 52.0f;
+	if (h > 80.0f) h = 80.0f;
+	return h;
+}
+
+static void draw_tool_label(const char *label, bool active)
+{
+	ImVec2 rmin = igGetItemRectMin();
+	ImVec2 rmax = igGetItemRectMax();
+	ImVec2 tsz = igCalcTextSize(label, NULL, false, -1.0f);
+	float tx = rmin.x + ((rmax.x - rmin.x) - tsz.x) * 0.5f;
+	float ty = rmax.y + 3.0f;
+	ImU32 col = active ? IM_COL32(96, 165, 250, 255)
+			   : (g_prefs.dark_mode ? IM_COL32(196, 202, 214, 235)
+						: IM_COL32(55, 65, 81, 240));
+	ImDrawList_AddText_Vec2(igGetWindowDrawList(), (ImVec2){tx, ty}, col, label, NULL);
+}
+
 void render_tools()
 {
 	igBeginGroup();
-	int n = 7; // total items 
-	ImVec2 btn_size = {145,145};
-	float total_btn = btn_size.x * n;
-	// float spacing = (igGetContentRegionAvail().x - total_btn) / (n - 1);
-	// igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){spacing, 0});
-	igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){10, 0});
-		const int icon_size = big_icon_size;
-	igPushFont(icon_font, icon_size);
+	int n = 7; /* total items */
+	float avail_w = igGetContentRegionAvail().x;
+	float gap = 8.0f;
+	float cell_w = (avail_w - gap * (n - 1)) / (float)n;
+	if (cell_w < 48.0f) cell_w = 48.0f;
+	ImGuiViewport *mv = igGetMainViewport();
+	float cell_h = vpt_tools_row_h(mv->WorkSize.y);
+	ImVec2 btn_size = {cell_w, cell_h};
+	igPushStyleVar_Vec2(ImGuiStyleVar_ItemSpacing, (ImVec2){gap, 0});
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
+	const float icon_size = icon_fit_px(btn_size);
+	igPushFont(icon_font_big, icon_size);
 	if (igButton(i_vpu_icon_thumbnail, btn_size))
 		handle_add_thumbnail(NULL);
 	igPopFont();
+	draw_tool_label("Add Thumbnail", add_thumbnail_path[0] != '\0');
 	tooltip("Add a cover thumbnail");
 	igSameLine(0.0f, -1.0f);
 
 
-	igPushFont(icon_font, icon_size);
+	igPushFont(icon_font_big, icon_size);
 	if (igButton(i_VPU_Icon_Vector_Remove_Thumbnail_2, btn_size))
-		handle_add_thumbnail(NULL);
+		add_thumbnail_path[0] = '\0';
 	igPopFont();
-	tooltip("Remove Thumbnail");
+	draw_tool_label("Remove Thumb", false);
+	tooltip("Remove thumbnail");
 	igSameLine(0.0f, -1.0f);
 
 
-	igPushFont(icon_font, icon_size);
-	if (igButton(i_VPU_Icon_Vector_Select_Frame_as_Thumbnail, btn_size))
-		handle_add_thumbnail(NULL);
+	igPushFont(icon_font_big, icon_size);
+	if (igButton(i_VPU_Icon_Vector_Select_Frame_as_Thumbnail, btn_size)) {
+		char cov_path[OS_PATHMAX];
+		vpt_data_path(cov_path, sizeof(cov_path), "vpt_cover_frame.bmp");
+		if (vp && vp_thumb_save_current_frame(vp->eng, cov_path)) {
+			ve_copy(add_thumbnail_path, sizeof(add_thumbnail_path), cov_path);
+		} else {
+			error_title = "Thumbnail capture failed";
+			error_message = "No video frame is available yet. Play or seek to a frame first.";
+		}
+	}
 	igPopFont();
-	tooltip("This frame as thumbnail");
+	draw_tool_label("Frame Cover", false);
+	tooltip("Select cover frame as thumbnail");
 	igSameLine(0.0f, -1.0f);
 
 
 
-	igPushFont(icon_font, icon_size);
-	jh_chk_button(i_vpu_icon_crop,&crop_enabled,btn_size);
+	igPushFont(icon_font_big, icon_size);
+	bool crop_tmp = crop_enabled != 0;
+	jh_chk_button(i_vpu_icon_crop, &crop_tmp, btn_size);
+	crop_enabled = crop_tmp ? 1 : 0;
 	igPopFont();
-	tooltip("Toogle Crop");
+	draw_tool_label("Crop", crop_enabled != 0);
+	tooltip("Toggle Crop (Esc to exit)");
 	igSameLine(0.0f, -1.0f);
 
-	igPushFont(icon_font, icon_size);
-	jh_chk_button(i_vpu_icon_trim,&should_trim,btn_size);
+	igPushFont(icon_font_big, icon_size);
+	jh_chk_button(i_vpu_icon_trim, &should_trim, btn_size);
 	igPopFont();
-	tooltip("Toogle Trim");
+	draw_tool_label("Trim", should_trim);
+	tooltip("Toggle Trim (I = start, O = end)");
 	igSameLine(0.0f, -1.0f);
 
-	igPushFont(icon_font, icon_size);
+	igPushFont(icon_font_big, icon_size);
 	if (igButton(i_vpu_icon_add_subs, btn_size))
 		handle_add_subtitle(NULL);
 	igPopFont();
+	draw_tool_label("Add Subtitle", add_subtitle_path[0] != '\0');
 	tooltip("Add subtitle");
 	igSameLine(0.0f, -1.0f);
 
-	igPushFont(icon_font, icon_size);
+	igPushFont(icon_font_big, icon_size);
 	if (igButton(i_vpu_icon_delete_sub, btn_size))
 		handle_remove_subtitle(NULL);
 	igPopFont();
-	tooltip("Add subtitle");
+	draw_tool_label("Remove Sub", remove_sub_enabled != 0);
+	tooltip("Remove subtitle");
 
 
-	igPopStyleVar(1);
+	igPopStyleVar(2);
+	igDummy((ImVec2){1.0f, TOOLS_LABEL_H});
 	igEndGroup();
 
 	render_remove_sub_popup();
@@ -1284,7 +1574,7 @@ void render_single_click_items(ImVec2 size)
 	local_reset_seq = app_reset_seq;
 	if (do_reset)
 		selected_rotation_button = ROTATE_NONE;
-	igBeginChild_Str("##singleclick", size, ImGuiChildFlags_AutoResizeY, 0);
+	igBeginChild_Str("##singleclick", size, ImGuiChildFlags_None, 0);
 	static int custom_rotate_angle = 0;
 	static RadioBtnItem items[ROTATE_END];
 	items[ROTATE_90] = (RadioBtnItem){i_vpu_icon_rotate_90, ROTATE_90,
@@ -1300,10 +1590,23 @@ void render_single_click_items(ImVec2 size)
 	int n = ROTATE_END;
 	float total_width = igGetContentRegionAvail().x;
 	float spacing = igGetStyle()->ItemSpacing.x;
+	float vgap = igGetStyle()->ItemSpacing.y;
+	/* Distribute sidebar height proportionally so the panel stays flush with
+	   the video preview at every window size (laptop through 4K fullscreen). */
+	float custom_row_h = (selected_rotation_button == ROTATE_CUSTOM) ? 32.0f : 0.0f;
+	float aspect_row_h = 34.0f;
+	float btn_budget = size.y - custom_row_h - aspect_row_h - vgap * 5.0f;
+	if (btn_budget < 220.0f) btn_budget = 220.0f;
+	float row_h4 = btn_budget * 0.21f;
+	float row_h2 = btn_budget * 0.29f;
+	if (row_h4 > 86.0f) row_h4 = 86.0f;
+	if (row_h2 > 118.0f) row_h2 = 118.0f;
+
 	float cell = (total_width - (n - 1) * spacing) / n;
-	ImVec2 btn_size = {cell, cell};
+	ImVec2 btn_size = {cell, row_h4};
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
 	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, small_icon_size);
+		igPushFont(icon_font_big, icon_fit_px(btn_size));
 		jh_radio_button(items[i].label, &selected_rotation_button,
 				items[i].id, btn_size);
 		igPopFont();
@@ -1311,6 +1614,7 @@ void render_single_click_items(ImVec2 size)
 		if (i < (n - 1))
 			igSameLine(0.0f, -1.0f);
 	}
+	igPopStyleVar(1);
 	switch (selected_rotation_button) {
 	case ROTATE_90:
 		video_config.rotate = 90;
@@ -1352,15 +1656,17 @@ void render_single_click_items(ImVec2 size)
 				       "Flip vertically", NULL}};
 	n = ARR_LEN(items2);
 	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
+	btn_size = (ImVec2){cell, row_h2};
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
 	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, big_icon_size);
+		igPushFont(icon_font_big, icon_fit_px(btn_size));
 		jh_chk_button(items2[i].label, items2[i].status, btn_size);
 		igPopFont();
 		tooltip(items2[i].tooltip);
 		if (i < (n - 1))
 			igSameLine(0.0f, -1.0f);
 	}
+	igPopStyleVar(1);
 	enum VolumeOption {
 		VOLUME_NONE = -1,
 		VOLUME_25_UP,
@@ -1369,19 +1675,20 @@ void render_single_click_items(ImVec2 size)
 		VOLUME_50_DOWN
 	};
 	static RadioBtnItem items3[] = {
-	    {i_vpu_icon_volume_50_up, VOLUME_50_UP, "Increase volume by 50%%",NULL},
-	    {i_vpu_icon_volume_25_Up, VOLUME_25_UP, "Increase volume by 25%%",NULL},
-	    {i_vpu_icon_volume_50_down, VOLUME_50_DOWN, "Reduce volume by 50%%",NULL},
-	    {i_vpu_icon_volume_25_down, VOLUME_25_DOWN, "Reduce volume by 25%%",NULL},
+	    {i_vpu_icon_volume_50_up, VOLUME_50_UP, "Increase volume by 50%",NULL},
+	    {i_vpu_icon_volume_25_Up, VOLUME_25_UP, "Increase volume by 25%",NULL},
+	    {i_vpu_icon_volume_50_down, VOLUME_50_DOWN, "Reduce volume by 50%",NULL},
+	    {i_vpu_icon_volume_25_down, VOLUME_25_DOWN, "Reduce volume by 25%",NULL},
 	};
 	n = ARR_LEN(items3);
 	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
+	btn_size = (ImVec2){cell, row_h4};
 	static int selected_volume_btn = VOLUME_NONE;
 	if (do_reset)
 		selected_volume_btn = VOLUME_NONE;
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
 	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, small_icon_size);
+		igPushFont(icon_font_big, icon_fit_px(btn_size));
 		jh_radio_button(items3[i].label, &selected_volume_btn,
 				items3[i].id, btn_size);
 		igPopFont();
@@ -1389,6 +1696,7 @@ void render_single_click_items(ImVec2 size)
 		if (i < (n - 1))
 			igSameLine(0.0f, -1.0f);
 	}
+	igPopStyleVar(1);
 	switch (selected_volume_btn) {
 	case VOLUME_25_UP:
 		video_config.scale_volume = 25;
@@ -1413,15 +1721,17 @@ void render_single_click_items(ImVec2 size)
 	};
 	n = ARR_LEN(items4);
 	cell = (total_width - (n - 1) * spacing) / n;
-	btn_size = (ImVec2){cell, cell};
+	btn_size = (ImVec2){cell, row_h2};
+	igPushStyleVar_Vec2(ImGuiStyleVar_FramePadding, (ImVec2){0.0f, 0.0f});
 	for (int i = 0; i < n; i++) {
-		igPushFont(icon_font, big_icon_size);
+		igPushFont(icon_font_big, icon_fit_px(btn_size));
 		jh_chk_button(items4[i].label, items4[i].status, btn_size);
 		igPopFont();
 		tooltip(items4[i].tooltip);
 		if (i < (n - 1))
 			igSameLine(0.0f, -1.0f);
 	}
+	igPopStyleVar(1);
 	static const char *items_aspect_ratio[] = {A(16, 9),
 						   A(4, 3),
 						   A(3, 2),
@@ -1463,6 +1773,10 @@ void render_single_click_items(ImVec2 size)
 	bool ratio_state_changed = igCombo_Str_arr(
 	    "##ratio", &aspect_ratio_selected, combo_box_item[idx],
 	    ARR_LEN(items_aspect_ratio), 0);
+	if (!original_aspect_ratio[0]) {
+		snprintf(original_aspect_ratio, sizeof(original_aspect_ratio), "Original");
+		snprintf(original_aspect_ratio_reverse, sizeof(original_aspect_ratio_reverse), "Original");
+	}
 	tooltip("Set the output aspect ratio");
 	igSameLine(0.0f, -1.0f);
 	btn_size = (ImVec2){cell, igGetItemRectSize().y};
@@ -1507,28 +1821,30 @@ void render_single_click_items(ImVec2 size)
 	}
 #endif
 	igEndChild();
-	static float trim_start;
-	static float trim_end = 0;
 	if (do_reset) {
-		trim_start = 0.0f;
-		trim_end = 0.0f;
+		g_trim_start = 0.0f;
+		g_trim_end = 0.0f;
 	}
 	float tl_dur = vp ? (float)vp_engine_duration(vp->eng) : 0.0f;
 	if (tl_dur <= 0.0f)
 		tl_dur = 1.0f;
-	if (trim_end <= 0.0f || trim_end > tl_dur)
-		trim_end = tl_dur;
+	if (g_trim_end <= 0.0f || g_trim_end > tl_dur)
+		g_trim_end = tl_dur;
+	if (g_trim_start < 0.0f || g_trim_start >= g_trim_end)
+		g_trim_start = 0.0f;
 	int tl_drag = 0;
 	float tl_scrub = 0.0f;
-	TimelineTrimWidget("##tl", &trim_start, &trim_end, tl_dur,
-			   (ImVec2){igGetContentRegionAvail().x, 50.0f},
-			   &tl_drag, &tl_scrub,should_trim);
+	TimelineTrimWidget("##tl", &g_trim_start, &g_trim_end, tl_dur,
+			   (ImVec2){igGetContentRegionAvail().x, 46.0f},
+			   &tl_drag, &tl_scrub, should_trim);
 	if (vp) {
 		static int tl_was_dragging = 0;
+		static int tl_was_playing = 0;
 		static double tl_last_seek_t = -1.0;
 		static float tl_last_sent = -1.0f;
 		if (tl_drag && !tl_was_dragging) {
-			if (vp_engine_is_playing(vp->eng))
+			tl_was_playing = vp_engine_is_playing(vp->eng) ? 1 : 0;
+			if (tl_was_playing)
 				vp_engine_pause(vp->eng);
 			vp_engine_scrub_begin(vp->eng);
 			tl_last_seek_t = -1.0;
@@ -1545,9 +1861,11 @@ void render_single_click_items(ImVec2 size)
 			}
 		}
 		if (!tl_drag && tl_was_dragging) {
-			if (tl_last_sent >= 0.0f)
-				vp_engine_seek(vp->eng, tl_last_sent, true);
 			vp_engine_scrub_end(vp->eng);
+			if (tl_last_sent >= 0.0f)
+				vp_engine_seek(vp->eng, tl_last_sent, !tl_was_playing);
+			if (tl_was_playing)
+				vp_engine_play(vp->eng);
 		}
 		tl_was_dragging = tl_drag;
 	}
@@ -1558,44 +1876,20 @@ void render_single_click_items(ImVec2 size)
 
 	igBeginDisabled(video_config.mute);	
 		if(should_trim)
-			AudioTracksTimeline(width, trim_start,trim_end, tl_dur);
+			AudioTracksTimeline(width, g_trim_start, g_trim_end, tl_dur);
 		else
-			AudioTracksTimeline(width, 0.0f,tl_dur, tl_dur);
+			AudioTracksTimeline(width, 0.0f, tl_dur, tl_dur);
 	}
 	igEndDisabled();
 
-	memset(audio_removed,video_config.mute,sizeof(audio_removed));
+	if (video_config.mute)
+		memset(audio_removed, 1, sizeof(audio_removed));
 	render_tools();
 	igEndGroup();
 #endif
 	igBeginGroup();
-	static char out_folder_name[OS_PATHMAX];
-	static bool out_same_as_input = true;
-	// igCheckbox("Output folder same as input folder", &out_same_as_input);
-	btn_size.y = 0;
-	btn_size.x = 200;
-	jh_chk_button("Quick Save", &out_same_as_input, (ImVec2){0,0});
-	igSameLine(0.0f, -1.0f);
-	igSetNextItemWidth(igGetContentRegionAvail().x - btn_size.x - spacing-200);
-	igBeginDisabled(out_same_as_input);
-	igInputTextWithHint("##input_out_folder", "Output Folder",
-			    out_folder_name, sizeof(out_folder_name), 0, NULL,
-			    NULL);
-	igSameLine(0.0f, -1.0f);
-	if (igButton(i_folder_open " Browse", btn_size)) {
-		const char *folder =
-		    tinyfd_selectFolderDialog("Select Folder", "");
-		if (folder) {
-			strncpy(out_folder_name, folder,
-				sizeof(out_folder_name) - 1);
-			out_folder_name[sizeof(out_folder_name) - 1] = '\0';
-		}
-	}
-	if(vp && out_same_as_input){
-				os_path_dirname(out_folder_name,sizeof(out_folder_name),current_video_path);
-	}
-	igEndDisabled();
-	igSameLine(0.0f, -1.0f);
+	/* Quick Save / Browse / Output Folder now live inside the dedicated
+	   Render / Export modal so the progress bar and Cancel button never clip. */
 	/* Apply preview filters only when the user is NOT mid-interaction.
 	   Dragging a crop/scale slider changes values every frame; rebuilding
 	   the filtergraph and re-seeking on every one of those frames floods
@@ -1630,6 +1924,7 @@ void render_single_click_items(ImVec2 size)
 	    a_sc_h != scale_h || a_sc_ka != scale_keep_aspect;
 	if ((changed && !igIsAnyItemActive()) || preview_dirty) {
 		preview_dirty = 0;
+		if (changed) undo_push_state();
 		applied_cfg = video_config;
 		applied_crop_en = crop_enabled;
 		a_sc_en = scale_enabled;
@@ -1639,88 +1934,59 @@ void render_single_click_items(ImVec2 size)
 		rebuild_preview_filters();
 	}
 
-	export_poll();
-	/* igSetCursorPosY(igGetWindowHeight() - 50 - */
-	/* 		igGetStyle()->WindowPadding.y); */
+	if (g_export_trigger) {
+		g_export_trigger = false;
+		if (vp && current_video_path[0])
+			render_modal_open();
+	}
 
-    static double pre_f = 0.0;
 	if (export_active()) {
 		double f = export_fraction();
-		if (f < pre_f) f = pre_f;
-		else pre_f = f;
-		char ov[32];
-		/* snprintf(ov, sizeof(ov), "%.0f%%", f * 100.0); */
-
-		int p = (int)(f * 100.0 + 0.5);
-		snprintf(ov, sizeof(ov), "%d%%", p);
-
-
-		float cancel_w = 100.0f;
-		float bar_w = igGetContentRegionAvail().x - cancel_w - spacing;
-		if (bar_w < 50.0f)
-			bar_w = 50.0f;
-		igProgressBar((float)f, (ImVec2){bar_w,0}, ov);
-		igSameLine(0.0f, spacing);
-		//cancle button
-		if (igButton("X", (ImVec2){cancel_w, 0}))
-			export_request_cancel();
-	} else if (igButton("Render", (ImVec2){-FLT_MIN, 0})) {
-		if (current_video_path[0]) {
-				pre_f = 0.0f;
-			float dur =
-			    vp ? (float)vp_engine_duration(vp->eng) : 0.0f;
-			float te = (trim_end > 0.0f) ? trim_end : dur;
-			int has_trim = (trim_start > 0.0f) ||
-				       (trim_end > 0.0f && trim_end < dur);
-			const char *out_dir = out_folder_name;
-			ExportRequest req;
-			memset(&req, 0, sizeof(req));
-			req.cfg = video_config;
-			req.trim_start = trim_start;
-			req.trim_end = te;
-			req.duration = dur;
-			req.has_trim = has_trim && should_trim;
-			req.crop_enabled = crop_enabled;
-			if (crop_enabled && src_width > 0 && src_height > 0) {
-				float sl, st, sr, sb;
-				crop_disp_to_src(crop_l, crop_t, crop_r, crop_b,
-						 video_config.rotate,
-						 video_config.flip_h,
-						 video_config.flip_v, &sl, &st,
-						 &sr, &sb);
-				req.crop_x = (int)(sl * src_width);
-				req.crop_y = (int)(st * src_height);
-				req.crop_w = (int)((sr - sl) * src_width) & ~1;
-				req.crop_h = (int)((sb - st) * src_height) & ~1;
-			}
-			req.scale_enabled = scale_enabled;
-			req.scale_w = scale_w;
-			req.scale_h = scale_h;
-			req.scale_keep_aspect = scale_keep_aspect;
-			ve_copy(req.thumbnail, sizeof(req.thumbnail),
-				add_thumbnail_path);
-			ve_copy(req.subtitle, sizeof(req.subtitle),
-				add_subtitle_path);
-			ve_copy(req.subtitle_lang, sizeof(req.subtitle_lang),
-				add_subtitle_lang);
-			req.remove_sub_enabled = remove_sub_enabled;
-			req.remove_sub_index = remove_sub_index;
-			req.n_drop_audio = 0;
-			for (int i = 0; i < audio_track_count &&
-					req.n_drop_audio < 16;
-			     i++)
-				if (audio_removed[i])
-					req.drop_audio_index
-					    [req.n_drop_audio++] =
-					    audio_tracks[i].index;
-			jh_generate_log();
-			export_start(current_video_path, out_dir, &req);
+		double el = export_elapsed_sec();
+		double eta = export_eta_sec();
+		char el_s[24], eta_s[24], pct_s[16], ov[96];
+		format_mmss(el, el_s, sizeof(el_s));
+		if (f < 0.10)
+			snprintf(pct_s, sizeof(pct_s), "%.1f%%", f * 100.0);
+		else
+			snprintf(pct_s, sizeof(pct_s), "%d%%", (int)(f * 100.0 + 0.5));
+		if (eta >= 0.0) {
+			format_mmss(eta, eta_s, sizeof(eta_s));
+			snprintf(ov, sizeof(ov), "%s  |  %s elapsed  |  ETA %s", pct_s, el_s, eta_s);
 		} else {
-			error_title = "No video";
-			error_message = "Load a video before rendering.";
+			snprintf(ov, sizeof(ov), "%s  |  %s elapsed", pct_s, el_s);
 		}
+		float det_w = 96.0f;
+		float cancel_w = 90.0f;
+		float bar_w = igGetContentRegionAvail().x - det_w - cancel_w - spacing * 2.0f;
+		if (bar_w < 120.0f) bar_w = 120.0f;
+		igProgressBar((float)f, (ImVec2){bar_w, 34.0f}, ov);
+		igSameLine(0.0f, spacing);
+		if (igButton("Details", (ImVec2){det_w, 34.0f}))
+			render_modal_open();
+		igSameLine(0.0f, spacing);
+		igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.danger);
+		igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.danger_hover);
+		if (igButton("Cancel", (ImVec2){cancel_w, 34.0f}))
+			export_request_cancel();
+		igPopStyleColor(2);
+		tooltip("Cancel export and delete temporary output");
+	} else {
+		bool can_render = (vp != NULL && current_video_path[0] != '\0');
+		igBeginDisabled(!can_render);
+		igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.accent);
+		igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.accent_hover);
+		if (igButton("Export video...", (ImVec2){-FLT_MIN, 34.0f})) {
+			render_modal_open();
+		}
+		igPopStyleColor(2);
+		igEndDisabled();
+		if (!can_render)
+			tooltip("Load a video first to export");
+		else
+			tooltip("Configure resolution, location, codec & export (Ctrl+Enter)");
 	}
-		
+
 	igEndGroup();
 }
 typedef enum { IMAGE, VIDEO, UNKNOWN } FileType;
@@ -1866,8 +2132,29 @@ void populate_user_thumbnail(const char *path) { (void)path; }
 
 void drop_callback(GLFWwindow *window, int count, const char **paths)
 {
+	(void)window;
 	if (count > 1) {
-		error_message = "Multiple file not supported.";
+		int added = 0;
+		const char *out_dir_use = g_prefs.quick_save ? "" : g_prefs.last_out_dir;
+		ExportRequest req;
+		memset(&req, 0, sizeof(req));
+		req.crf = -1;
+		ve_copy(req.vcodec, sizeof(req.vcodec),
+			ve_hw_pick_video_codec(g_prefs.hw_accel, false));
+		req.force_transcode = 0;
+		for (int i = 0; i < count; i++) {
+			if (paths[i] && os_isfile(paths[i]) && os_exists(paths[i]) &&
+			    check_file_type(paths[i]) == VIDEO) {
+				if (bq_add(paths[i], out_dir_use, &req) > 0)
+					added++;
+			}
+		}
+		static char qmsg[128];
+		snprintf(qmsg, sizeof(qmsg),
+			 "Added %d video(s) to the Batch Processing Queue.\nOpen the Convert tab to start the batch.",
+			 added);
+		error_title = "Batch Queue Updated";
+		error_message = qmsg;
 		return;
 	}
 	if (!os_isfile(paths[0]) || !os_exists(paths[0])) {
@@ -1908,278 +2195,489 @@ cleanup:
 }
 
 
+static void format_mmss(double sec, char *out, size_t cap)
+{
+	if (sec < 0.0) sec = 0.0;
+	int s = (int)(sec + 0.5);
+	int h = s / 3600;
+	int m = (s % 3600) / 60;
+	int r = s % 60;
+	if (h > 0)
+		snprintf(out, cap, "%d:%02d:%02d", h, m, r);
+	else
+		snprintf(out, cap, "%02d:%02d", m, r);
+}
+
+static void open_video_dialog(void)
+{
+	const char *f = tinyfd_openFileDialog("Open Video File", "", 0, NULL, NULL, 0);
+	if (f)
+		drop_callback(window, 1, &f);
+}
+
+static void render_remove_video_popup(void)
+{
+	if (g_confirm_remove_popup) {
+		igOpenPopup_Str("Remove Video?", 0);
+		g_confirm_remove_popup = false;
+	}
+	ImGuiViewport *mv = igGetMainViewport();
+	ImVec2 center = {mv->WorkPos.x + mv->WorkSize.x * 0.5f,
+			 mv->WorkPos.y + mv->WorkSize.y * 0.5f};
+	igSetNextWindowPos(center, ImGuiCond_Always, (ImVec2){0.5f, 0.5f});
+	if (igBeginPopupModal("Remove Video?", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+		igTextUnformatted("Close the current video and discard unsaved edit settings?", NULL);
+		igSpacing();
+		igPushStyleColor_Vec4(ImGuiCol_Button, g_theme.danger);
+		igPushStyleColor_Vec4(ImGuiCol_ButtonHovered, g_theme.danger_hover);
+		if (igButton("Remove", (ImVec2){110, 0})) {
+			if (vp) {
+				vp_destroy(vp);
+				vp = NULL;
+			}
+			current_video_path[0] = '\0';
+			reset_edit_state();
+			igCloseCurrentPopup();
+		}
+		igPopStyleColor(2);
+		igSameLine(0, 8);
+		if (igButton("Cancel", (ImVec2){110, 0})) {
+			igCloseCurrentPopup();
+		}
+		igEndPopup();
+	}
+}
+
+#include "ui/ui_undo.h"
+
 void handle_shortcut()
 {
-		if (igIsKeyPressed_Bool(ImGuiKey_P, false) || igIsKeyPressed_Bool(ImGuiKey_Space, false)) {
-				if(vp_engine_is_playing(vp->eng)){
-						vp_engine_pause(vp->eng);
-				}
-				else{
-						vp_engine_play(vp->eng);
-				}
-		}else if(igIsKeyPressed_Bool(ImGuiKey_M, false)){
-				video_config.mute = !video_config.mute;
+	/* Don't fire app shortcuts while the user is actively rebinding a key. */
+	if (g_kb_capturing >= 0) {
+		kb_poll_capture();
+		return;
+	}
+
+	if (kb_pressed(ACT_OPEN)) {
+		open_video_dialog();
+		return;
+	}
+	if (kb_pressed(ACT_UNDO)) {
+		undo_step();
+		return;
+	}
+	if (kb_pressed(ACT_REDO)) {
+		redo_step();
+		return;
+	}
+	if (kb_pressed(ACT_EXPORT)) {
+		if (vp && !export_active()) g_export_trigger = true;
+		return;
+	}
+	if (igIsKeyPressed_Bool(ImGuiKey_Escape, false)) {
+		if (crop_enabled) crop_enabled = 0;
+		return;
+	}
+	if (!vp) return;
+
+	if (kb_pressed(ACT_PLAY_PAUSE)) {
+		if (vp_engine_is_playing(vp->eng))
+			vp_engine_pause(vp->eng);
+		else
+			vp_engine_play(vp->eng);
+	} else if (kb_pressed(ACT_MUTE)) {
+		video_config.mute = !video_config.mute;
+	} else if (kb_pressed(ACT_STEP_BACK_SEC)) {
+		double t = vp_engine_position(vp->eng) - 1.0;
+		if (t < 0.0) t = 0.0;
+		vp_engine_seek(vp->eng, t, true);
+	} else if (kb_pressed(ACT_STEP_FWD_SEC)) {
+		double dur = vp_engine_duration(vp->eng);
+		double t = vp_engine_position(vp->eng) + 1.0;
+		if (dur > 0.0 && t > dur) t = dur;
+		vp_engine_seek(vp->eng, t, true);
+	} else if (kb_pressed(ACT_STEP_BACK)) {
+		vp_engine_step(vp->eng, -1);
+	} else if (kb_pressed(ACT_STEP_FWD)) {
+		vp_engine_step(vp->eng, 1);
+	} else if (kb_pressed(ACT_SHUTTLE_BACK)) {
+		double r = vp_engine_get_rate(vp->eng) - 0.5;
+		if (r < 0.25) {
+			vp_engine_pause(vp->eng);
+			vp_engine_set_rate(vp->eng, 1.0);
+		} else {
+			vp_engine_set_rate(vp->eng, r);
+			vp_engine_play(vp->eng);
 		}
+	} else if (kb_pressed(ACT_SHUTTLE_STOP)) {
+		vp_engine_pause(vp->eng);
+		vp_engine_set_rate(vp->eng, 1.0);
+	} else if (kb_pressed(ACT_SHUTTLE_FWD)) {
+		if (!vp_engine_is_playing(vp->eng)) {
+			vp_engine_set_rate(vp->eng, 1.0);
+			vp_engine_play(vp->eng);
+		} else {
+			double r = vp_engine_get_rate(vp->eng) + 0.5;
+			if (r > 4.0) r = 4.0;
+			vp_engine_set_rate(vp->eng, r);
+		}
+	} else if (kb_pressed(ACT_TRIM_IN)) {
+		float pos = (float)vp_engine_position(vp->eng);
+		float dur = (float)vp_engine_duration(vp->eng);
+		if (dur <= 0.0f) dur = 1.0f;
+		should_trim = true;
+		if (pos >= 0.0f && pos < (g_trim_end > 0.0f ? g_trim_end : dur)) {
+			g_trim_start = pos;
+			undo_push_state();
+		}
+	} else if (kb_pressed(ACT_TRIM_OUT)) {
+		float pos = (float)vp_engine_position(vp->eng);
+		float dur = (float)vp_engine_duration(vp->eng);
+		if (dur <= 0.0f) dur = 1.0f;
+		should_trim = true;
+		if (pos > g_trim_start && pos <= dur) {
+			g_trim_end = pos;
+			undo_push_state();
+		}
+	} else if (kb_pressed(ACT_TOGGLE_TRIM)) {
+		should_trim = !should_trim;
+		undo_push_state();
+	} else if (kb_pressed(ACT_TOGGLE_CROP)) {
+		crop_enabled = crop_enabled ? 0 : 1;
+		undo_push_state();
+	} else if (kb_pressed(ACT_ROTATE_CW)) {
+		video_config.rotate = (video_config.rotate + 90) % 360;
+		preview_dirty = 1;
+		undo_push_state();
+	}
+}
+
+#include "ui/ui_tabs.h"
+#include "ui/ui_render_modal.h"
+
+static void vpt_glfw_error_cb(int code, const char *desc)
+{
+	fprintf(stderr, "GLFW error %d: %s\n", code, desc ? desc : "(unknown)");
 }
 
 int main(int argc, char *argv[])
 {
-	if (!glfwInit())
+	(void)argc;
+	(void)argv;
+	ui_prefs_load(&g_prefs);
+	kb_load();
+
+	glfwSetErrorCallback(vpt_glfw_error_cb);
+	if (!glfwInit()) {
+		fprintf(stderr, "glfwInit failed!\n");
 		return -1;
-	// Decide GL+GLSL versions
+	}
+#if __APPLE__
+	const char *glsl_version = "#version 150";
 	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
-#if __APPLE__
-	// GL 3.2 Core + GLSL 150
-	const char *glsl_version = "#version 150";
 #else
-	// GL 3.2 + GLSL 130
 	const char *glsl_version = "#version 130";
+	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
 #endif
-	// just an extra window hint for resize
 	glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 	float main_scale = ImGui_ImplGlfw_GetContentScaleForMonitor(
-	    glfwGetPrimaryMonitor()); // Valid on GLFW 3.3+ only
-	window =
-	    glfwCreateWindow((int)(WIDTH * 16),
-			     (int)(HEIGHT * 9), APP_TITLE, NULL, NULL);
+	    glfwGetPrimaryMonitor());
+	if (main_scale <= 0.0f) main_scale = 1.0f;
 
+	window = glfwCreateWindow(g_prefs.win_w, g_prefs.win_h, APP_TITLE, NULL, NULL);
+#if !defined(__APPLE__)
+	if (!window) {
+		/* Fallback for drivers/VMs that don't expose OpenGL 3.2 Core. */
+		glfwDefaultWindowHints();
+		glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+		glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+		glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+		glsl_version = "#version 120";
+		window = glfwCreateWindow(g_prefs.win_w, g_prefs.win_h, APP_TITLE, NULL, NULL);
+	}
+#endif
 	if (!window) {
 		printf("Failed to create window! Terminating!\n");
 		glfwTerminate();
 		return -1;
 	}
 
-#if defined(_WIN32) && defined(DWMWA_USE_IMMERSIVE_DARK_MODE)
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(
-        glfwGetWin32Window(window),
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &dark,
-        sizeof(dark)
-    );
-#endif
-
-
-
-	glfwSetWindowSizeLimits(window, WIDTH * 16, HEIGHT * 9,GLFW_DONT_CARE, GLFW_DONT_CARE);
-	glfwSetWindowAspectRatio(window, 16, 9);
+	/* Free-resize window with sensible minimum (no locked 16:9 ratio). */
+	glfwSetWindowSizeLimits(window, 860, 580, GLFW_DONT_CARE, GLFW_DONT_CARE);
 	glfwMakeContextCurrent(window);
 	gladLoadGL(glfwGetProcAddress);
 
-
-
-GLFWimage icon[1];
-#include "app_icon.h"
-icon[0].pixels = stbi_load_from_memory(asset_AppIcon_5_png,asset_AppIcon_5_png_len,&icon[0].width, &icon[0].height, NULL, 4);
-
-if (icon[0].pixels)
-{
-    glfwSetWindowIcon(window, 1, icon);
-    stbi_image_free(icon[0].pixels);
-}
-
-
-
-
-
-
-
-
-
-	// enable vsync
 	glfwSwapInterval(1);
-	// check opengl version sdl uses
-	printf("opengl version: %s\n", (char *)glGetString(GL_VERSION));
-	// setup imgui
 	igCreateContext(NULL);
-	// set docking
 	ImGuiIO *ioptr = igGetIO();
-	ioptr->ConfigFlags |=
-	    ImGuiConfigFlags_NavEnableKeyboard; // Enable Keyboard Controls
+	static char g_imgui_ini_path[OS_PATHMAX];
+	vpt_data_path(g_imgui_ini_path, sizeof(g_imgui_ini_path), "imgui.ini");
+	ioptr->IniFilename = g_imgui_ini_path;
+	/* Keyboard navigation takes priority over conflicting playback shortcuts. */
+	ioptr->ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 	ImGuiStyle *style = igGetStyle();
-	ImGuiStyle_ScaleAllSizes(
-	    style,
-	    main_scale); // Bake a fixed style scale. (until we have a solution
-	style->FontScaleDpi = main_scale; // Set initial font scale. (using
-#if GLFW_VERSION_MAJOR >= 3 && GLFW_VERSION_MINOR >= 3
-	ioptr->ConfigDpiScaleFonts =
-	    true; // [Experimental] Automatically overwrite style.FontScaleDpi
-	ioptr->ConfigDpiScaleViewports =
-	    true; // [Experimental] Scale Dear ImGui and Platform Windows when
-#endif
+	/* Single clean DPI scaling path (avoids mixed double-scaling on multi-monitor). */
+	ImGuiStyle_ScaleAllSizes(style, main_scale);
+	style->FontScaleDpi = main_scale;
+
 	ImGui_ImplGlfw_InitForOpenGL(window, true);
 	ImGui_ImplOpenGL3_Init(glsl_version);
-	igStyleColorsDark(NULL);
+	ui_apply_theme(g_prefs.dark_mode, window);
 
-	/* ImFontConfig *font_cfg = ImFontConfig_ImFontConfig(); */
-	/* font_cfg->SizePixels = 16.0f; */
-	/* ImFontAtlas_AddFontDefault(ioptr->Fonts, font_cfg); */
-	/* ImFontConfig_destroy(font_cfg); */
-	/* ImFontConfig *icon_cfg = ImFontConfig_ImFontConfig(); */
-	/* icon_cfg->FontDataOwnedByAtlas = true; */
-	/* icon_cfg->MergeMode = true; */
-	/* icon_cfg->SizePixels = 16.0f; */
-	/* icon_cfg->GlyphOffset.y = 3.0f; */
-	/* icon_font = ImFontAtlas_AddFontFromFileTTF( */
-	/*     ioptr->Fonts, "asset/fonts/icomoon.ttf", 16.0f, icon_cfg, NULL); */
-	/* ImFontConfig_destroy(icon_cfg); */
+	char log_path[OS_PATHMAX];
+	vpt_data_path(log_path, sizeof(log_path), "vpt_log.txt");
+	logger_init(&logger, log_path);
+	logger.min_level = g_prefs.log_level;
+	log_info(&logger, "Starting %s v%s", APP_TITLE, APP_VERSION);
 
+	const float ui_font_size = 16.0f;
+	const float icon_font_size = ui_font_size * 0.78f;
 
-logger_init(&logger,"vpt_log.txt");
-const float ui_font_size   = 16.0f;
-const float icon_font_size = ui_font_size * 0.75f;  /* relative; tune 0.7–0.8 */
+	bool loaded_ui_font = false;
+#if defined(_WIN32)
+	const char *font_candidates[] = {
+		"C:\\Windows\\Fonts\\segoeui.ttf",
+		"C:\\Windows\\Fonts\\arial.ttf",
+		NULL
+	};
+#elif defined(__APPLE__)
+	const char *font_candidates[] = {
+		"/System/Library/Fonts/SFNS.ttf",
+		"/System/Library/Fonts/Helvetica.ttc",
+		NULL
+	};
+#else
+	const char *font_candidates[] = {
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		"/usr/share/fonts/TTF/DejaVuSans.ttf",
+		NULL
+	};
+#endif
+	for (int fi = 0; font_candidates[fi]; fi++) {
+		if (os_exists(font_candidates[fi])) {
+			ImFontConfig *fc = ImFontConfig_ImFontConfig();
+			fc->PixelSnapH = true;
+			if (ImFontAtlas_AddFontFromFileTTF(ioptr->Fonts, font_candidates[fi],
+							   ui_font_size, fc, NULL)) {
+				loaded_ui_font = true;
+				ImFontConfig_destroy(fc);
+				break;
+			}
+			ImFontConfig_destroy(fc);
+		}
+	}
+	if (!loaded_ui_font) {
+		ImFontConfig *font_cfg = ImFontConfig_ImFontConfig();
+		font_cfg->SizePixels = ui_font_size;
+		ImFontAtlas_AddFontDefault(ioptr->Fonts, font_cfg);
+		ImFontConfig_destroy(font_cfg);
+	}
 
-ImFontConfig *font_cfg = ImFontConfig_ImFontConfig();
-font_cfg->SizePixels = ui_font_size;
-ImFontAtlas_AddFontDefault(ioptr->Fonts, font_cfg);
-ImFontConfig_destroy(font_cfg);
+	ImFontConfig *icon_cfg = ImFontConfig_ImFontConfig();
+	icon_cfg->MergeMode = true;
+	icon_cfg->PixelSnapH = true;
+	icon_cfg->GlyphOffset.y = 0.5f;
+	icon_cfg->GlyphMinAdvanceX = icon_font_size;
+	icon_cfg->FontDataOwnedByAtlas = false;
+	icon_font = ImFontAtlas_AddFontFromMemoryTTF(ioptr->Fonts, icomoon_ttf,
+						     icomoon_ttf_len, icon_font_size,
+						     icon_cfg, NULL);
+	ImFontConfig_destroy(icon_cfg);
 
-ImFontConfig *icon_cfg = ImFontConfig_ImFontConfig();
-icon_cfg->MergeMode        = true;
-icon_cfg->PixelSnapH       = true;
-icon_cfg->GlyphOffset.y = 0.3f;
-icon_cfg->GlyphMinAdvanceX = icon_font_size;
-icon_cfg->FontDataOwnedByAtlas = false;
+	/* Standalone un-merged icon font for large square buttons so glyphs never
+	   inherit Segoe UI's baseline/metrics or get clipped at top/bottom. */
+	ImFontConfig *big_icon_cfg = ImFontConfig_ImFontConfig();
+	big_icon_cfg->MergeMode = false;
+	big_icon_cfg->PixelSnapH = true;
+	big_icon_cfg->FontDataOwnedByAtlas = false;
+	icon_font_big = ImFontAtlas_AddFontFromMemoryTTF(ioptr->Fonts, icomoon_ttf,
+							 icomoon_ttf_len, 48.0f,
+							 big_icon_cfg, NULL);
+	ImFontConfig_destroy(big_icon_cfg);
 
-icon_font = ImFontAtlas_AddFontFromMemoryTTF(ioptr->Fonts, icomoon_ttf, icomoon_ttf_len, icon_font_size,icon_cfg, NULL);
-ImFontConfig_destroy(icon_cfg);
-
-
-
-	
-	ImVec4 clearColor;
-	clearColor.x = 0.45f;
-	clearColor.y = 0.55f;
-	clearColor.z = 0.60f;
-	clearColor.w = 1.00f;
+	undo_push_state();
+	ve_hw_probe_all();
+	bq_init();
 	glfwSetDropCallback(window, drop_callback);
 	if (vp) {
 		vp_engine_pause(vp->eng);
-		vp_engine_seek(vp->eng, 0.0,
-			       true); /* paused on the first frame at startup */
+		vp_engine_seek(vp->eng, 0.0, true);
 	}
-
-
-	style->WindowRounding = 0.0f;
-	style->FrameRounding = 10.0f;
-	style->GrabRounding = 10.0f;
-	style->TabRounding = 5.0f;
-
 
 	while (!glfwWindowShouldClose(window)) {
 		glfwPollEvents();
-		// start imgui frame
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 		igNewFrame();
-		if(vp && !ioptr->WantTextInput)
-				handle_shortcut();
-
+		export_poll();
+		if (!ioptr->WantTextInput)
+			handle_shortcut();
 
 		ImGuiViewport *viewport = igGetMainViewport();
-		igSetNextWindowPos(viewport->Pos, ImGuiCond_Always,
-				   (ImVec2){0, 0});
+		igSetNextWindowPos(viewport->Pos, ImGuiCond_Always, (ImVec2){0, 0});
 		igSetNextWindowSize(viewport->Size, ImGuiCond_Always);
 		{
 			igBegin("main_window", NULL,
 				ImGuiWindowFlags_NoResize |
 				    ImGuiWindowFlags_NoCollapse |
-				    ImGuiWindowFlags_NoTitleBar |
-				    ImGuiWindowFlags_NoScrollbar);
+				    ImGuiWindowFlags_NoTitleBar);
 			if (igBeginTabBar("Tabs", 0)) {
-				if (igBeginTabItem("Single Click", NULL, 0)) {
-					const int w = 300;
-#if 0
-					jh_drag_and_drop_area(
-					    (ImVec2){
-						igGetContentRegionAvail().x -
-						    w - 10,
-						470},
-					    THUMBNAIL_SIZE, 0xFF1A1A1A, 0xFF2D2D2D);
-					igSameLine(0.0f, -1.0f);
-#endif
+				if (igBeginTabItem("Editor", NULL, 0)) {
+					/* Top action bar */
+					if (igButton(i_folder_open " Open", (ImVec2){0, 0}))
+						open_video_dialog();
+					tooltip("Open video file (Ctrl+O)");
+					igSameLine(0, 6);
+					igBeginDisabled(!undo_can());
+					if (igButton("Undo", (ImVec2){0, 0})) undo_step();
+					igEndDisabled();
+					tooltip("Undo last edit (Ctrl+Z)");
+					igSameLine(0, 4);
+					igBeginDisabled(!redo_can());
+					if (igButton("Redo", (ImVec2){0, 0})) redo_step();
+					igEndDisabled();
+					tooltip("Redo edit (Ctrl+Y)");
+					igSameLine(0, 6);
+					igBeginDisabled(!vp);
+					if (igButton("Reset All", (ImVec2){0, 0})) {
+						reset_edit_state();
+						undo_push_state();
+					}
+					igEndDisabled();
+					tooltip("Reset all edit settings");
+
+					if (vp && src_width > 0 && src_height > 0) {
+						igSameLine(0, 14);
+						int out_w = scale_enabled ? scale_w : src_width;
+						int out_h = scale_enabled ? scale_h : src_height;
+						if (out_w > src_width || out_h > src_height) {
+							igTextColored(g_theme.warning,
+								      "%dx%d -> %dx%d (upscaling)",
+								      src_width, src_height, out_w, out_h);
+						} else {
+							igTextColored(g_theme.text_muted,
+								      "%dx%d -> %dx%d",
+								      src_width, src_height, out_w, out_h);
+						}
+					}
+
+					float theme_btn_w = 88.0f;
+					float avail_top = igGetWindowWidth() - style->WindowPadding.x - theme_btn_w;
+					igSameLine(avail_top, 0.0f);
+					if (igButton(g_prefs.dark_mode ? "Light" : "Dark", (ImVec2){theme_btn_w, 0})) {
+						g_prefs.dark_mode = !g_prefs.dark_mode;
+						ui_apply_theme(g_prefs.dark_mode, window);
+					}
+					tooltip("Toggle Light / Dark theme");
+					igSeparator();
+
+					igBeginChild_Str("##editor_content", (ImVec2){0, 0}, ImGuiChildFlags_None, 0);
+					ImVec2 avail = igGetContentRegionAvail();
+					if (!vp) {
+						vp_render(NULL, avail.x, avail.y > 180.0f ? avail.y - 4.0f : 180.0f);
+					} else {
+					float side_w = avail.x * 0.25f;
+					if (side_w < 260.0f) side_w = 260.0f;
+					if (side_w > 460.0f) side_w = 460.0f;
+					float prev_w = avail.x - side_w - style->ItemSpacing.x;
+					if (prev_w < 260.0f) prev_w = 260.0f;
+
+					/* Account for REAL height of player transport controls & attachment
+					   chips when a video is loaded so the Render bar NEVER hides below
+					   the window edge. */
+					float player_ctrl_h = vp ? 72.0f : 0.0f;
+					float tools_h = vpt_tools_row_h(viewport->WorkSize.y) + TOOLS_LABEL_H + 4.0f;
+					int vis_audio = audio_track_count > 3 ? 3 : audio_track_count;
+					float audio_h = (vis_audio > 0) ? (vis_audio * (AUDIO_TL_ROW_H + 8.0f) + 8.0f) : 28.0f;
+					int n_attach = (add_thumbnail_path[0] ? 1 : 0)
+						     + (add_subtitle_path[0] ? 1 : 0)
+						     + (remove_sub_enabled ? 1 : 0);
+					float attach_h = n_attach > 0 ? (n_attach * 32.0f + 8.0f) : 0.0f;
+					float tl_h = 46.0f;
+					float export_h = 44.0f;
+					float bottom_h = player_ctrl_h + tl_h + audio_h + tools_h + attach_h + export_h + style->ItemSpacing.y * 6.0f + 12.0f;
+					float prev_h = avail.y - bottom_h;
+					if (prev_h < 180.0f) prev_h = 180.0f;
+
 					igBeginGroup();
-					vp_render(vp,
-						  igGetContentRegionAvail().x -
-						      w - 10,
-						  470);
+					vp_render(vp, prev_w, prev_h);
 					igEndGroup();
 					igSameLine(0.0f, -1.0f);
 					igBeginDisabled(!vp);
-					render_single_click_items((ImVec2){w, 0});
+					render_single_click_items((ImVec2){side_w, prev_h + player_ctrl_h});
 					igEndDisabled();
-					/* Crop overlay LAST: it draws via the
-					   window draw list and positions its
-					   handles with absolute screen coords, so
-					   keeping it out of the two-column flow
-					   above stops it from dragging the panel's
-					   bottom section up over the player. */
 					if (crop_enabled && g_preview_has_img) {
-						ImVec2 save =
-						    igGetCursorScreenPos();
+						ImVec2 save = igGetCursorScreenPos();
 						crop_widget(
 						    g_preview_img_min,
-						    (ImVec2){g_preview_img_max.x -
-								 g_preview_img_min
-								     .x,
-							     g_preview_img_max.y -
-								 g_preview_img_min
-								     .y},
+						    (ImVec2){g_preview_img_max.x - g_preview_img_min.x,
+							     g_preview_img_max.y - g_preview_img_min.y},
 						    g_preview_angle,
 						    g_preview_box_min,
 						    g_preview_box_max, false);
 						igSetCursorScreenPos(save);
 					}
-					error_dialog_render();
+					}
+					igEndChild();
 					igEndTabItem();
 				}
 
-
-
-#if 1
 				if (igBeginTabItem("Convert", NULL, 0)) {
-					/* vp_render(vp, 300, 300); */
+					render_tab_convert();
 					igEndTabItem();
 				}
-
-
-
 				if (igBeginTabItem("Repair", NULL, 0)) {
-					igText("Content of Tab 2");
+					render_tab_repair();
 					igEndTabItem();
 				}
-
-
-
-				if (igBeginTabItem(i_vpu_icon_settings,NULL, 0)) {
-					igText("WIP work in progress");
+				if (igBeginTabItem(i_vpu_icon_settings " Settings", NULL, 0)) {
+					render_tab_settings();
 					igEndTabItem();
 				}
-
-				if (igBeginTabItem(i_info, NULL, 0)) {
-					igText("WIP work in progress");
+				if (igBeginTabItem(i_info " Info", NULL, 0)) {
+					render_tab_info();
 					igEndTabItem();
 				}
-#endif
 				igEndTabBar();
 			}
+			render_remove_video_popup();
+			render_modal_draw();
+			error_dialog_render();
 			igEnd();
 		}
-		// render
 		igRender();
 		glfwMakeContextCurrent(window);
-		glViewport(0, 0, (int)ioptr->DisplaySize.x,
-			   (int)ioptr->DisplaySize.y);
-		glClearColor(clearColor.x, clearColor.y, clearColor.z,
-			     clearColor.w);
+		glViewport(0, 0, (int)ioptr->DisplaySize.x, (int)ioptr->DisplaySize.y);
+		glClearColor(g_theme.clear_color.x, g_theme.clear_color.y,
+			     g_theme.clear_color.z, g_theme.clear_color.w);
 		glClear(GL_COLOR_BUFFER_BIT);
 		ImGui_ImplOpenGL3_RenderDrawData(igGetDrawData());
 		glfwSwapBuffers(window);
 	}
-	// clean up
+
+	/* Clean shutdown: persist window size/prefs and cancel active export cleanly. */
+	int ww = 0, wh = 0;
+	glfwGetWindowSize(window, &ww, &wh);
+	if (ww >= 800 && wh >= 560) {
+		g_prefs.win_w = ww;
+		g_prefs.win_h = wh;
+	}
+	ui_prefs_save(&g_prefs);
+	kb_save();
+	bq_shutdown();
+	export_repair_shutdown();
+	export_shutdown();
+	ts_stop();
+	aw_stop();
+	if (vp) {
+		vp_destroy(vp);
+		vp = NULL;
+	}
 	logger_close(&logger);
 	ImGui_ImplOpenGL3_Shutdown();
 	ImGui_ImplGlfw_Shutdown();

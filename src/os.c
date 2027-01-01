@@ -20,6 +20,7 @@
 #include <limits.h>
 #ifdef _WIN32
     #include <windows.h>
+    #include <shellapi.h>
     #include <direct.h>
     #include <process.h>
     #include <io.h>
@@ -31,6 +32,7 @@
     #include <unistd.h>
     #include <dirent.h>
     #include <sys/stat.h>
+    #include <sys/statvfs.h>
     #include <sys/types.h>
     #include <sys/utsname.h>
     #include <pwd.h>
@@ -230,8 +232,32 @@ static inline char *os_realpath(const char *path, char *out, int size) {
     char tmp[OS_PATHMAX];
     if (!realpath(path, tmp)) return NULL;
     if ((int)strlen(tmp) >= size) return NULL;
-    strcpy(out, tmp);
+    snprintf(out, (size_t)size, "%s", tmp);
     return out;
+#endif
+}
+
+static inline long long os_free_disk_bytes(const char *path) {
+    if (!path || !path[0]) return -1;
+#ifdef _WIN32
+    ULARGE_INTEGER free_avail;
+    if (GetDiskFreeSpaceExA(path, &free_avail, NULL, NULL))
+        return (long long)free_avail.QuadPart;
+    return -1;
+#else
+    struct statvfs sv;
+    if (statvfs(path, &sv) == 0)
+        return (long long)sv.f_bavail * (long long)sv.f_frsize;
+    return -1;
+#endif
+}
+
+static inline int os_atomic_rename(const char *src, const char *dst) {
+    if (!src || !dst) return -1;
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+#else
+    return rename(src, dst);
 #endif
 }
 
@@ -451,6 +477,45 @@ static inline const char *os_path_ext(const char *path) {
     if (!b) return "";
     const char *d = strrchr(b, '.');
     return d ? d : "";
+}
+
+#ifndef _WIN32
+static inline void os_shell_escape_sq(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    if (cap == 0) return;
+    for (size_t i = 0; src[i] && j + 5 < cap; i++) {
+        if (src[i] == '\'') {
+            dst[j++] = '\''; dst[j++] = '\\'; dst[j++] = '\''; dst[j++] = '\'';
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+#endif
+
+static inline void os_open_folder_for_file(const char *path) {
+    if (!path || !path[0]) return;
+#ifdef _WIN32
+    char dir[OS_PATHMAX];
+    if (os_path_dirname(dir, sizeof(dir), path) == 0)
+        ShellExecuteA(NULL, "open", dir, NULL, NULL, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    char esc[OS_PATHMAX * 2];
+    os_shell_escape_sq(path, esc, sizeof(esc));
+    char arg[sizeof(esc) + 16];
+    snprintf(arg, sizeof(arg), "open -R '%s'", esc);
+    (void)system(arg);
+#else
+    char dir[OS_PATHMAX];
+    if (os_path_dirname(dir, sizeof(dir), path) == 0) {
+        char esc[OS_PATHMAX * 2];
+        os_shell_escape_sq(dir, esc, sizeof(esc));
+        char arg[sizeof(esc) + 16];
+        snprintf(arg, sizeof(arg), "xdg-open '%s'", esc);
+        (void)system(arg);
+    }
+#endif
 }
 
 static inline int os_path_isabs(const char *path) {

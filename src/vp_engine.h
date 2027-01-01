@@ -122,10 +122,12 @@ void vp_engine_scrub_end(VPEngine* e);
 void   vp_engine_set_rate(VPEngine* e, double rate);
 double vp_engine_get_rate(VPEngine* e);
 
-void  vp_engine_set_volume(VPEngine* e, float vol01); /* 0.0 .. 1.0          */
+void  vp_engine_set_volume(VPEngine* e, float vol); /* 0.0 .. 4.0 (1.0 = unity) */
 float vp_engine_get_volume(VPEngine* e);
 void  vp_engine_set_muted(VPEngine* e, bool muted);
 bool  vp_engine_is_muted(VPEngine* e);
+void  vp_engine_set_mono(VPEngine* e, bool mono);
+bool  vp_engine_is_mono(VPEngine* e);
 
 /* ── loop / in-out region ─────────────────────────────────────────────────── */
 
