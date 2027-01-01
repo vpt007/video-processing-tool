@@ -6,7 +6,7 @@
  *
  *      in   "clip.mp4"
  *      trim 00:00:10  1:05.5      # keyframe-accurate, lossless when possible
- *      rotate 90                  # lossless (display matrix)
+ *      rotate 90                  # transcodes video (executor rejects lossless rotate)
  *      mute                       # lossless (drop audio)
  *      crop 1280 720 100 60       # forces video re-encode
  *      volume 150%                # audio re-encode only

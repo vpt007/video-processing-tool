@@ -33,6 +33,10 @@
  */
 
 #include "vp_engine.h"
+#ifndef VE_WITH_LIBAV
+#define VE_WITH_LIBAV
+#endif
+#include "ve/ve_hw.h"
 
 #include <GLFW/glfw3.h>
 #include "miniaudio.h"
@@ -146,8 +150,9 @@ static void pq_destroy(PacketQueue* q) {
 /* takes ownership of pkt (moves it). returns 0 ok, -1 abort. */
 static int pq_put(PacketQueue* q, AVPacket* pkt) {
     PacketList* e = malloc(sizeof(*e));
-    if (!e) return -1;
+    if (!e) { av_packet_unref(pkt); return -1; }
     e->pkt = av_packet_alloc();
+    if (!e->pkt) { free(e); av_packet_unref(pkt); return -1; }
     av_packet_move_ref(e->pkt, pkt);
     e->next = NULL;
     pthread_mutex_lock(&q->mu);
@@ -276,7 +281,7 @@ typedef struct {
 
 static void ring_init(Ring* r, int cap_samples) {
     r->data  = malloc((size_t)cap_samples * sizeof(float));
-    r->cap   = cap_samples;
+    r->cap   = r->data ? cap_samples : 0;
     r->head  = r->tail = 0;
     r->abort = 0;
     atomic_store(&r->count, 0);
@@ -349,6 +354,10 @@ struct VPEngine {
     /* decoder contexts are owned by their decode threads */
     AVCodecContext*  vctx;
     AVCodecContext*  actx;
+    enum AVPixelFormat hw_pix_fmt;
+    enum AVPixelFormat hw_slot;
+    enum AVPixelFormat vf_pix_fmt;
+    bool             hw_decode_active;
     int              vsi;      /* active video stream index (read_thread owns) */
     int              asi;      /* active audio stream index */
     int              has_audio;
@@ -411,9 +420,10 @@ struct VPEngine {
     /* playback rate (×1000 to stay integer-atomic). 1000 = 1.0× */
     atomic_int       rate_milli;
 
-    /* volume / mute (applied in the audio callback) */
-    atomic_int       volume_milli;   /* 0..1000 */
+    /* volume / mute / mono downmix (applied live in the audio callback) */
+    atomic_int       volume_milli;   /* 0..4000 (1000 = unity gain) */
     atomic_int       muted;
+    atomic_int       downmix_mono;
 
     /* loop / in-out region (written under cmd_mu, read loosely on GL thread) */
     atomic_int       loop_on;
@@ -514,10 +524,12 @@ static int build_vf(VPEngine* vp) {
     AVRational sar = vp->vctx->sample_aspect_ratio;
     if (!sar.num) sar = (AVRational){1,1};
 
+    enum AVPixelFormat src_pf = (vp->vf_pix_fmt != AV_PIX_FMT_NONE) ? vp->vf_pix_fmt : vp->vctx->pix_fmt;
+    if (src_pf == AV_PIX_FMT_NONE) src_pf = AV_PIX_FMT_YUV420P;
     char args[512];
     snprintf(args, sizeof(args),
         "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/%d:pixel_aspect=%d/%d:colorspace=%d:range=%d",
-        vp->vctx->width, vp->vctx->height, (int)vp->vctx->pix_fmt,
+        vp->vctx->width, vp->vctx->height, (int)src_pf,
         tb.num, tb.den, fr.num ? fr.num : 25, fr.den ? fr.den : 1,
         sar.num, sar.den, (int)vp->vctx->colorspace, (int)vp->vctx->color_range);
 
@@ -571,10 +583,17 @@ static int build_af(VPEngine* vp) {
     char chl[64];
     av_channel_layout_describe(&vp->actx->ch_layout, chl, sizeof(chl));
 
+    /* Use the audio stream's REAL time_base (e.g. 1/1000 on MKV/WebM), NOT
+       1/sample_rate — otherwise decoded frame pts are mis-scaled by e.g. 48x,
+       pushing get_audio_clock() deeply negative and freezing video playback! */
+    AVRational tb = vp->fmt->streams[vp->asi]->time_base;
+    if (tb.num <= 0 || tb.den <= 0)
+        tb = (AVRational){1, vp->actx->sample_rate};
+
     char args[512];
     snprintf(args, sizeof(args),
-        "time_base=1/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%s",
-        vp->actx->sample_rate, vp->actx->sample_rate,
+        "time_base=%d/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%s",
+        tb.num, tb.den, vp->actx->sample_rate,
         av_get_sample_fmt_name(vp->actx->sample_fmt), chl);
 
     const AVFilter* bsrc  = avfilter_get_by_name("abuffer");
@@ -651,7 +670,10 @@ static int open_video_codec(VPEngine* vp) {
     if (!c) return -1;
     vp->vctx = avcodec_alloc_context3(c);
     avcodec_parameters_to_context(vp->vctx, s->codecpar);
-    vp->vctx->thread_count = 2;
+    vp->vctx->thread_count = 4;
+    vp->hw_pix_fmt = AV_PIX_FMT_NONE;
+    vp->hw_decode_active = false;
+    vp->vf_pix_fmt = vp->vctx->pix_fmt;
     if (avcodec_open2(vp->vctx, c, NULL) < 0) return -1;
 
     vp->out_w = (int)(vp->vctx->width  * vp->scale) & ~1;
@@ -712,7 +734,10 @@ static void set_ext_clock(VPEngine* vp, double pts, int paused) {
 }
 
 static double get_master_clock(VPEngine* vp) {
-    if (vp->has_audio) return get_audio_clock(vp);   /* may be NAN briefly */
+    if (vp->has_audio && vp->audio_ok) {
+        double ac = get_audio_clock(vp);
+        if (!isnan(ac)) return ac;
+    }
     return get_ext_clock(vp);
 }
 
@@ -734,17 +759,118 @@ static void ma_data_cb(ma_device* dev, void* out, const void* in, ma_uint32 fram
     int got = ring_read(&vp->pcm, dst, n);
     if (got < n) memset(dst + got, 0, (size_t)(n - got) * sizeof(float));
 
-    /* Volume / mute is applied AFTER draining: muting must not stall the clock
-       (the ring is still consumed), it just zeroes the output. */
+    /* Volume / mute / mono downmix applied live AFTER draining the ring:
+       no filtergraph rebuild, no ring clear, no clock jump or 2x catch-up burst. */
     if (atomic_load(&vp->muted)) {
         memset(dst, 0, (size_t)got * sizeof(float));
     } else {
+        if (atomic_load(&vp->downmix_mono) && vp->pcm_ch >= 2) {
+            int ch = vp->pcm_ch;
+            int nframes = got / ch;
+            for (int f = 0; f < nframes; f++) {
+                float sum = 0.0f;
+                for (int c = 0; c < ch; c++) sum += dst[f * ch + c];
+                float avg = sum / (float)ch;
+                for (int c = 0; c < ch; c++) dst[f * ch + c] = avg;
+            }
+        }
         int vol = atomic_load(&vp->volume_milli);
         if (vol != 1000) {
             float g = vol / 1000.0f;
-            for (int i = 0; i < got; i++) dst[i] *= g;
+            for (int i = 0; i < got; i++) {
+                float s = dst[i] * g;
+                if (s > 1.0f) s = 1.0f;
+                else if (s < -1.0f) s = -1.0f;
+                dst[i] = s;
+            }
         }
     }
+}
+
+static int vp_smart_seek(AVFormatContext* fmt, int si, double t, double dur) {
+    if (!fmt) return -1;
+    if (t < 0.0) t = 0.0;
+    if (dur > 0.0 && t > dur) t = dur;
+
+    /* For the very start, normal backward timestamp seek is always exact. */
+    if (t <= 1.0)
+        return av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
+
+    int vsi = si;
+    if (vsi < 0) {
+        for (unsigned i = 0; i < fmt->nb_streams; i++) {
+            if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                vsi = (int)i;
+                break;
+            }
+        }
+    }
+    int64_t fsz = fmt->pb ? avio_size(fmt->pb) : -1;
+    AVPacket* probe = av_packet_alloc();
+
+    /* Step 1: try standard timestamp seek first. */
+    int ts_rc = av_seek_frame(fmt, -1, (int64_t)(t * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+    if (ts_rc >= 0 && (t <= 15.0 || dur <= 30.0 || fsz <= 0 || !probe || vsi < 0)) {
+        av_packet_free(&probe);
+        return ts_rc;
+    }
+
+    /* Step 2: ACTUALLY VERIFY where av_seek_frame landed! Some MKV files have
+       broken/stale Cues (e.g. idx_n=1458 yet seeking to 1200s lands at 6s!). */
+    if (ts_rc >= 0 && probe && vsi >= 0) {
+        double landed = NAN;
+        for (int k = 0; k < 200; k++) {
+            if (av_read_frame(fmt, probe) < 0) break;
+            if (probe->stream_index == vsi && probe->pts != AV_NOPTS_VALUE) {
+                landed = probe->pts * av_q2d(fmt->streams[vsi]->time_base);
+                av_packet_unref(probe);
+                break;
+            }
+            av_packet_unref(probe);
+        }
+        if (!isnan(landed) && fabs(t - landed) <= 25.0) {
+            av_packet_free(&probe);
+            /* Re-position cleanly right at that verified keyframe. */
+            return av_seek_frame(fmt, -1, (int64_t)(t * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+        }
+    }
+
+    /* Step 3: Proportional byte seek + up to 3 refinement steps. */
+    if (fsz <= 0 || dur <= 0.0) {
+        av_packet_free(&probe);
+        return ts_rc;
+    }
+    double best_pos = (double)fsz * (t / dur);
+    if (best_pos < 0.0) best_pos = 0.0;
+    if (best_pos > (double)(fsz - 1)) best_pos = (double)(fsz - 1);
+
+    for (int iter = 0; iter < 3; iter++) {
+        int rc = av_seek_frame(fmt, -1, (int64_t)best_pos, AVSEEK_FLAG_BYTE);
+        if (rc < 0) break;
+        if (!probe || vsi < 0) break;
+
+        double got_pts = NAN;
+        for (int k = 0; k < 400; k++) {
+            if (av_read_frame(fmt, probe) < 0) break;
+            if (probe->stream_index == vsi && probe->pts != AV_NOPTS_VALUE) {
+                got_pts = probe->pts * av_q2d(fmt->streams[vsi]->time_base);
+                av_packet_unref(probe);
+                break;
+            }
+            av_packet_unref(probe);
+        }
+        if (isnan(got_pts)) break;
+        double err = t - got_pts;
+        if (fabs(err) <= 10.0) break;
+        double bps = (double)fsz / dur;
+        best_pos += err * bps;
+        if (best_pos < 0.0) best_pos = 0.0;
+        if (best_pos > (double)(fsz - 1)) best_pos = (double)(fsz - 1);
+    }
+    av_packet_free(&probe);
+
+    /* Final seek to the refined cluster start (so packets start cleanly on keyframe). */
+    return av_seek_frame(fmt, -1, (int64_t)best_pos, AVSEEK_FLAG_BYTE);
 }
 
 /* ── video decode thread ──────────────────────────────────────────────────── */
@@ -753,8 +879,10 @@ static void* video_thread(void* arg) {
     VPEngine* vp  = arg;
     AVPacket* pkt = av_packet_alloc();
     AVFrame*  raw = av_frame_alloc();
+    AVFrame*  sw  = av_frame_alloc();
     AVFrame*  flt = av_frame_alloc();
     int       pkt_serial = -1;
+    int       last_serial = -1;
 
     /* backward-step ring (see struct comment): holds the most recent frames
        whose pts is still below back_ref, for the current back-step episode. */
@@ -787,6 +915,10 @@ static void* video_thread(void* arg) {
         if (atomic_load(&vp->v_reopen) || atomic_load(&vp->vf_rebuild)) {
             av_packet_unref(pkt); continue;
         }
+        if (pkt_serial != last_serial) {
+            avcodec_flush_buffers(vp->vctx);
+            last_serial = pkt_serial;
+        }
 
         int is_eof = (pkt->data == NULL);              /* null packet = drain */
         int sret = avcodec_send_packet(vp->vctx, is_eof ? NULL : pkt);
@@ -795,7 +927,25 @@ static void* video_thread(void* arg) {
                 int r = avcodec_receive_frame(vp->vctx, raw);
                 if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
                 if (r < 0) break;
-                if (av_buffersrc_add_frame_flags(vp->vf_src, raw, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
+                AVFrame* src_frm = raw;
+                if (raw->pts == AV_NOPTS_VALUE && raw->best_effort_timestamp != AV_NOPTS_VALUE)
+                    raw->pts = raw->best_effort_timestamp;
+                if (vp->hw_decode_active && raw->format == (int)vp->hw_pix_fmt) {
+                    av_frame_unref(sw);
+                    if (av_hwframe_transfer_data(sw, raw, 0) < 0) {
+                        av_frame_unref(raw);
+                        continue;
+                    }
+                    sw->pts = raw->pts;
+                    sw->best_effort_timestamp = raw->best_effort_timestamp;
+                    src_frm = sw;
+                }
+                if (src_frm->format != (int)vp->vf_pix_fmt && src_frm->format != AV_PIX_FMT_NONE) {
+                    vp->vf_pix_fmt = (enum AVPixelFormat)src_frm->format;
+                    build_vf(vp);
+                    if (!vp->vfg) { av_frame_unref(raw); continue; }
+                }
+                if (av_buffersrc_add_frame_flags(vp->vf_src, src_frm, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
                     while (av_buffersink_get_frame(vp->vf_sink, flt) >= 0) {
                         double pts = (flt->pts == AV_NOPTS_VALUE)
                                    ? NAN : flt->pts * av_q2d(vp->vf_tb);
@@ -898,6 +1048,7 @@ out:
     for (int i = 0; i < bring_n; i++) av_frame_free(&bring[i]);
     av_packet_free(&pkt);
     av_frame_free(&raw);
+    av_frame_free(&sw);
     av_frame_free(&flt);
     return NULL;
 }
@@ -910,6 +1061,7 @@ static void* audio_thread(void* arg) {
     AVFrame*  raw = av_frame_alloc();
     AVFrame*  flt = av_frame_alloc();
     int       pkt_serial = -1;
+    int       last_serial = -1;
 
     while (!atomic_load(&vp->quit)) {
 
@@ -917,6 +1069,7 @@ static void* audio_thread(void* arg) {
             atomic_store(&vp->a_reopen, 0);
             open_audio_codec(vp);
             build_af(vp);
+            last_serial = -1;
             continue;
         }
         if (atomic_load(&vp->af_rebuild)) {
@@ -931,6 +1084,10 @@ static void* audio_thread(void* arg) {
         if (atomic_load(&vp->a_reopen) || atomic_load(&vp->af_rebuild)) {
             av_packet_unref(pkt); continue;
         }
+        if (pkt_serial != last_serial) {
+            avcodec_flush_buffers(vp->actx);
+            last_serial = pkt_serial;
+        }
 
         int is_eof = (pkt->data == NULL);
         int sret = avcodec_send_packet(vp->actx, is_eof ? NULL : pkt);
@@ -939,6 +1096,8 @@ static void* audio_thread(void* arg) {
                 int r = avcodec_receive_frame(vp->actx, raw);
                 if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
                 if (r < 0) break;
+                if (raw->pts == AV_NOPTS_VALUE && raw->best_effort_timestamp != AV_NOPTS_VALUE)
+                    raw->pts = raw->best_effort_timestamp;
                 if (av_buffersrc_add_frame_flags(vp->af_src, raw, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
                     while (av_buffersink_get_frame(vp->af_sink, flt) >= 0) {
                         double pts = (flt->pts == AV_NOPTS_VALUE)
@@ -1038,8 +1197,7 @@ static void* read_thread(void* arg) {
                           !atomic_load(&vp->is_playing) && vp->has_video;
             atomic_store(&vp->seek_want_precise, 0);
 
-            int64_t ts = (int64_t)(t * AV_TIME_BASE);
-            if (av_seek_frame(vp->fmt, -1, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+            if (vp_smart_seek(vp->fmt, vp->vsi, t, vp->duration) >= 0) {
                 if (precise) {
                     pthread_mutex_lock(&vp->drop_mu);
                     vp->drop_to = t;
@@ -1271,10 +1429,16 @@ unsigned int vp_engine_texture(VPEngine* vp, int* w, int* h) {
 static void request_seek(VPEngine* vp, double t, int precise);
 
 void vp_engine_set_vf(VPEngine* vp, const char* vf) {
+    const char* next = vf ? vf : "";
+    int changed = 0;
     pthread_mutex_lock(&vp->fstr_mu);
-    strncpy(vp->cur_vf, vf ? vf : "", sizeof(vp->cur_vf) - 1);
-    vp->cur_vf[sizeof(vp->cur_vf)-1] = 0;
+    if (strncmp(vp->cur_vf, next, sizeof(vp->cur_vf) - 1) != 0) {
+        strncpy(vp->cur_vf, next, sizeof(vp->cur_vf) - 1);
+        vp->cur_vf[sizeof(vp->cur_vf)-1] = 0;
+        changed = 1;
+    }
     pthread_mutex_unlock(&vp->fstr_mu);
+    if (!changed) return;
     atomic_store(&vp->vf_rebuild, 1);
     if (!atomic_load(&vp->is_playing)) vp_engine_refresh(vp);
 }
@@ -1295,11 +1459,23 @@ void vp_engine_refresh(VPEngine* vp) {
 }
 
 void vp_engine_set_af(VPEngine* vp, const char* af) {
+    const char* next = af ? af : "";
+    int changed = 0;
     pthread_mutex_lock(&vp->fstr_mu);
-    strncpy(vp->cur_af, af ? af : "", sizeof(vp->cur_af) - 1);
-    vp->cur_af[sizeof(vp->cur_af)-1] = 0;
+    if (strncmp(vp->cur_af, next, sizeof(vp->cur_af) - 1) != 0) {
+        strncpy(vp->cur_af, next, sizeof(vp->cur_af) - 1);
+        vp->cur_af[sizeof(vp->cur_af)-1] = 0;
+        changed = 1;
+    }
     pthread_mutex_unlock(&vp->fstr_mu);
-    /* clear stale audio so the new filter doesn't play after queued PCM */
+    if (!changed) return;
+    /* Invalidate audio_clock_end BEFORE clearing the ring so get_audio_clock()
+       cannot jump forward by the cleared buffer duration (+2s). */
+    double cur_pos = vp_engine_position(vp);
+    pthread_mutex_lock(&vp->aclock_mu);
+    vp->audio_clock_end = NAN;
+    pthread_mutex_unlock(&vp->aclock_mu);
+    set_ext_clock(vp, cur_pos, !atomic_load(&vp->is_playing));
     ring_clear(&vp->pcm);
     atomic_store(&vp->af_rebuild, 1);
     if (!atomic_load(&vp->is_playing)) vp_engine_refresh(vp);
@@ -1529,8 +1705,12 @@ void vp_engine_update(VPEngine* vp) {
         if (out > in && pos >= out) { request_seek(vp, in, 0); wake_read(vp); }
     }
 
-    /* end-of-stream: demuxer hit EOF and everything has been shown/heard */
-    if (atomic_load(&vp->is_playing) && vp->pictq.n == 0 &&
+    /* end-of-stream: demuxer hit EOF and everything has been shown/heard
+       (skip while a seek is pending/flushing so replay doesn't instantly stop). */
+    if (atomic_load(&vp->is_playing) &&
+        !atomic_load(&vp->seek_req) &&
+        atomic_load(&vp->seek_epoch) == atomic_load(&vp->seek_epoch_done) &&
+        vp->pictq.n == 0 &&
         atomic_load(&vp->pcm.count) == 0 && atomic_load(&vp->eof_reached)) {
         atomic_store(&vp->is_playing, 0);
         atomic_store(&vp->finished, 1);
@@ -1546,27 +1726,20 @@ void vp_engine_update(VPEngine* vp) {
 
 void vp_engine_play(VPEngine* vp) {
     if (atomic_load(&vp->is_playing)) return;
+    double cur_pos = vp->display_pts;
+    if (cur_pos < 0.0 || isnan(cur_pos)) cur_pos = 0.0;
+
     if (atomic_load(&vp->finished)) {           /* restart from the beginning */
         atomic_store(&vp->finished, 0);
+        cur_pos = 0.0;
         request_seek(vp, 0.0, 0);
-    }
-    else if (atomic_load(&vp->resync_on_play)) {
+    } else if (atomic_load(&vp->resync_on_play)) {
         /* A paused step/seek left audio away from the shown frame. Seek both
-           streams to the displayed frame so playback resumes in sync instead of
-           stalling while audio catches up, and anchor the clock there so the
-           first frames are timed from the displayed position, not a stale base. */
-        request_seek(vp, vp->display_pts, 0);
-        set_ext_clock(vp, vp->display_pts, 0);
-        atomic_store(&vp->resync_on_play, 0);
-        atomic_store(&vp->step_fwd, 0);
-        atomic_store(&vp->back_active, 0);
-        atomic_store(&vp->present_req, PR_NORMAL);
-        atomic_store(&vp->is_playing, 1);
-        wake_read(vp);
-        return;
+           streams to the displayed frame so playback resumes in sync. */
+        request_seek(vp, cur_pos, 0);
     }
     atomic_store(&vp->resync_on_play, 0);
-    set_ext_clock(vp, get_ext_clock(vp), 0);
+    set_ext_clock(vp, cur_pos, 0);
     atomic_store(&vp->step_fwd, 0);
     atomic_store(&vp->back_active, 0);
     atomic_store(&vp->present_req, PR_NORMAL);
@@ -1675,13 +1848,15 @@ double vp_engine_get_rate(VPEngine* vp) { return atomic_load(&vp->rate_milli) / 
 
 void vp_engine_set_volume(VPEngine* vp, float v) {
     if (v < 0.0f) v = 0.0f;
-    if (v > 1.0f) v = 1.0f;
+    if (v > 4.0f) v = 4.0f;
     atomic_store(&vp->volume_milli, (int)(v * 1000.0f + 0.5f));
 }
 
 float vp_engine_get_volume(VPEngine* vp) { return atomic_load(&vp->volume_milli) / 1000.0f; }
 void  vp_engine_set_muted(VPEngine* vp, bool m) { atomic_store(&vp->muted, m ? 1 : 0); }
 bool  vp_engine_is_muted(VPEngine* vp) { return atomic_load(&vp->muted) != 0; }
+void  vp_engine_set_mono(VPEngine* vp, bool mono) { atomic_store(&vp->downmix_mono, mono ? 1 : 0); }
+bool  vp_engine_is_mono(VPEngine* vp) { return atomic_load(&vp->downmix_mono) != 0; }
 
 /* ── loop region ──────────────────────────────────────────────────────────── */
 
@@ -1740,6 +1915,7 @@ bool vp_engine_snapshot(VPEngine* vp, VPFrameRGB* out) {
     int w = vp->snap_w, h = vp->snap_h;
     out->width = w; out->height = h; out->stride = w * 3;
     out->pixels = malloc((size_t)w * h * 3);
+    if (!out->pixels) { pthread_mutex_unlock(&vp->snap_mu); return false; }
     if (out->pixels) memcpy(out->pixels, vp->snap_rgb, (size_t)w * h * 3);
     pthread_mutex_unlock(&vp->snap_mu);
     return out->pixels != NULL;

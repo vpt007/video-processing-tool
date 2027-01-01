@@ -1,0 +1,20 @@
+function(run_checked)
+    execute_process(COMMAND ${ARGV} RESULT_VARIABLE result)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "Command failed (${result}): ${ARGV}")
+    endif()
+endfunction()
+
+if(RUNTIME_DIR)
+    set(ENV{PATH} "${RUNTIME_DIR};$ENV{PATH}")
+endif()
+
+file(MAKE_DIRECTORY "${TEST_DIR}")
+set(input "${TEST_DIR}/input.mp4")
+run_checked("${FFMPEG}" -hide_banner -loglevel error -y
+    -f lavfi -i testsrc2=size=160x96:rate=25 -t 1 -c:v libx264 -pix_fmt yuv420p "${input}")
+foreach(codec libx264 h264_nvenc)
+    set(output "${TEST_DIR}/${codec}.mp4")
+    run_checked("${TEST_EXE}" "${input}" "${output}" "${codec}")
+    run_checked("${FFMPEG}" -hide_banner -loglevel error -i "${output}" -f null -)
+endforeach()

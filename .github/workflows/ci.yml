@@ -1,0 +1,11 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run pure-C unit tests
+        run: |
+          gcc -std=c11 -Wall -Wextra -Isrc src/ve/ve_dsl.c src/ve/ve_ops.c src/ve/ve_plan.c tests/test_ve.c -lm -o test_ve
+          ./test_ve

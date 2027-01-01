@@ -162,6 +162,15 @@ typedef struct {
     /* metadata */
     char  meta[16][256];  int n_meta;
 
+    /* encoding options (Phase 4 — empty/0 uses defaults) */
+    char  vcodec[32];                 /* e.g. "libx264", "libx265", "h264_nvenc" */
+    char  acodec[32];                 /* e.g. "aac", "libmp3lame", "libopus" */
+    char  preset[16];                 /* e.g. "fast", "medium", "slow" */
+    int   crf;                        /* 0..51, or -1 for default (18) */
+    int   video_bitrate_kbps;         /* >0 overrides CRF with bitrate target */
+    int   audio_bitrate_kbps;         /* >0 overrides default 192 kbps */
+    bool  force_transcode;            /* convert tab forces re-encode */
+
     /* summary */
     bool  lossless;                   /* true iff no stream is transcoded        */
 } VePlan;
